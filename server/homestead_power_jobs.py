@@ -97,6 +97,7 @@ def _run_power_job(operation_id, power_plan, force=False, resumed=False):
     phase_state = {"phase": "reviewed"}
 
     def power_progress(phase, percent, message, **details):
+        details.update(_cordon_found(operation_id, power_plan, phase))
         updated = OPS.record_phase(operation_id, phase, percent, message, owner=POD_NAME or None, **details)
         phase_state["phase"] = phase
         if phase == "sending":
@@ -128,17 +129,82 @@ def _run_power_job(operation_id, power_plan, force=False, resumed=False):
         raise  # another replica owns the job; nothing to record or send here
     except Exception as e:
         uncertain = phase_state["phase"] in ("sending", "observing")
-        message = ("Power submission outcome is uncertain; inspect the existing job/helper before retrying" if uncertain else
-                   "Power was not sent. Inspect the host's cordon state: " + str(e))
         if uncertain:
+            message = "Whether the restart or shutdown was sent is uncertain. Check the existing job and helper before trying again."
             power_progress("observing", 20, message)
         else:
-            # Power was not sent: what was stopped to wait for the host starts
-            # again now. The host stays cordoned, so an app tied to it waits
-            # for scheduling to be allowed.
+            # Power was not sent: the cordon this job put on comes off first,
+            # so what was stopped to wait for the host can start there again
+            # now. A cordon from before the job stays.
+            message, cordon = _after_stop(operation_id, power_plan, "Nothing was sent", str(e))
             message, restored = _start_what_was_held(operation_id, message)
-            power_progress("failed", 10, message, failed_phase=phase_state["phase"], **restored)
+            power_progress("failed", 10, message, failed_phase=phase_state["phase"], **cordon, **restored)
         raise PowerNotSent(message, {"id": operation_id}) from e
+
+
+def _job_ref(operation_id):
+    return next(((i.get("ref") or {}) for i in OPS.stored() if i.get("id") == operation_id), {})
+
+
+def _cordon_found(operation_id, power_plan, phase):
+    """At the job's cordon step, just before it cordons: whether the host has
+    no cordon yet, so that the cordon there after it is this job's own (#1289).
+    Recorded once: a resumed job finds its own cordon from its first run and
+    keeps that first answer. A host that cannot be read, or is not the reviewed
+    host, counts as cordoned already, so its cordon is never taken off."""
+    if phase != "cordoning":
+        return {}
+    try:
+        if "own_cordon" in _job_ref(operation_id):
+            return {}
+        own = False
+        if power_plan.get("node_uid"):
+            found = kget(f"/api/v1/nodes/{urllib.parse.quote(power_plan['node'], safe='')}")
+            own = ((found.get("metadata") or {}).get("uid") == power_plan["node_uid"]
+                   and not (found.get("spec") or {}).get("unschedulable"))
+    except Exception:
+        own = False
+    return {"own_cordon": own}
+
+
+# The drain's and the recheck's own words for the cordon, which the job says
+# itself once it knows what became of it.
+_CORDON_WORDS = (("The host stays cordoned, and nothing was sent: ", ""), ("The host stays cordoned. ", ""),
+                 ("The host stays cordoned; ", ""), (" Nothing was sent.", ""), (", so nothing was sent", ""))
+
+
+def _after_stop(operation_id, power_plan, opening, cause):
+    """A job that stopped before power (or before maintenance opened): the
+    cordon it put on comes off; a cordon from before it stays. Returns the
+    job's message, saying what is true of the cordon now, and what its record
+    gets. Only this job's cordon, on the reviewed host (by uid): a job from
+    before own_cordon was recorded, or stopped before its cordon step, leaves
+    the host as it is and says so as before."""
+    ref = _job_ref(operation_id)
+    if "own_cordon" not in ref or ref.get("planned_outage") or ref.get("forced"):
+        return f"{opening}. Check whether the host is still cordoned: {cause}", {}
+    for old, new in _CORDON_WORDS:
+        cause = cause.replace(old, new)
+    cause = (cause[:1].upper() + cause[1:]).rstrip(" .")    # what follows starts with ". "
+    if ref.get("cordoned_before") is not False or not ref["own_cordon"]:
+        return f"{opening}. The host stays cordoned, as it was before this job. {cause}", {}
+    try:
+        found = kget(f"/api/v1/nodes/{urllib.parse.quote(power_plan['node'], safe='')}")
+    except Exception as error:
+        return f"{opening}. The host stays cordoned, because it could not be read: {error}. {cause}", {}
+    if (found.get("metadata") or {}).get("uid") != power_plan.get("node_uid"):
+        return f"{opening}. The host was replaced during this job, so its cordon was left alone. {cause}", {}
+    if not (found.get("spec") or {}).get("unschedulable"):
+        return f"{opening}. The host is not cordoned. {cause}", {}
+    try:
+        NODE_ACTIONS.set_cordon(power_plan["node"], False)
+    except Exception as error:
+        return f"{opening}. The host stays cordoned, because uncordoning it failed: {error}. {cause}", {}
+    return f"{opening}. The host was uncordoned, because this job had cordoned it. {cause}", {"uncordoned": True}
+
+
+def _key(item):
+    return (item.get("kind"), item.get("ns"), item.get("name"))
 
 
 def _held_by(operation_id):
@@ -147,8 +213,9 @@ def _held_by(operation_id):
 
 def _start_what_was_held(operation_id, message):
     """What this job stopped starts again. The message says so, and the second
-    answer is what the job's record gets."""
+    answer is what the job's record gets. The message ends with one full stop."""
     restored = {}
+    message = message.rstrip(" .")
     held = _held_by(operation_id)
     if held:
         try:
@@ -157,13 +224,14 @@ def _start_what_was_held(operation_id, message):
             message += (". Started again: " + ", ".join(started)) if started else ""
             message += (". Left as they are: " + ", ".join(left)) if left else ""
         except Exception as error:
-            message += f". What was stopped could not be started again ({str(error)[:120]}); start it by hand"
-    return message, restored
+            message += f". What was stopped could not be started again ({str(error)[:120]}). Start it manually"
+    return message + ".", restored
 
 
 # The words of the steps it shares with a reboot, for a job that sends no power.
-_POWER_WORDS = (("; power has not been sent", ""), (" before power", ""), ("Power was not sent", "Maintenance was not opened"),
-                ("power was not sent", "maintenance was not opened"), ("before retrying power control", "before retrying"))
+_POWER_WORDS = ((". Nothing has been sent to the host yet", ""), ("Nothing was sent", "Maintenance was not started"),
+                ("nothing was sent", "maintenance was not started"),
+                (" before the restart or shutdown", ""))
 
 
 def _maintenance_words(text):
@@ -182,11 +250,13 @@ def _run_maintenance(operation_id, power_plan, resumed=False):
     planned_outage = bool(power_plan.get("planned_outage"))
 
     def progress(phase, percent, message, **details):
+        details.update(_cordon_found(operation_id, power_plan, phase))
         return OPS.record_phase(operation_id, phase, percent, _maintenance_words(message), owner=POD_NAME or None, **details)
 
     def before_open():
         (POWER.recheck_planned_outage if planned_outage else POWER.recheck_after_drain)(power_plan)
 
+    opening = False
     try:
         steps = []
         if not _opened_by(node, operation_id):
@@ -194,6 +264,7 @@ def _run_maintenance(operation_id, power_plan, resumed=False):
             steps = NODE_ACTIONS.node_maintain(
                 node, before_open, power_plan["drain_pods"], progress, planned_outage=planned_outage, resumed=resumed,
                 hold=None if planned_outage else (lambda: hold_for_power(operation_id, power_plan, progress)))["steps"]
+            opening = True
             _open_maintenance(operation_id, power_plan, declared, planned_outage)
         progress("maintained", 100, f"In maintenance: {declared['reason']}")
         OPS.advance_soon()     # the job is done: until the loop sees that, it blocks a Reboot
@@ -207,9 +278,14 @@ def _run_maintenance(operation_id, power_plan, resumed=False):
             message = f"In maintenance: {declared['reason']}. Its job could not record that ({str(e)[:120]})"
             progress("failed", 100, message)
             raise PowerNotSent(message, {"id": operation_id}) from e
-        message, restored = _start_what_was_held(
-            operation_id, "Maintenance was not opened. Inspect the host's cordon state: " + _maintenance_words(str(e)))
-        progress("failed", 10, message, **restored)
+        if opening:
+            # Whether the event was written is not known: the host stays
+            # cordoned, as the error says.
+            message, cordon = "Maintenance was not started. Check whether the host is still cordoned: " + str(e), {}
+        else:
+            message, cordon = _after_stop(operation_id, power_plan, "Maintenance was not started", str(e))
+        message, restored = _start_what_was_held(operation_id, _maintenance_words(message))
+        progress("failed", 10, message, **cordon, **restored)
         raise PowerNotSent(message, {"id": operation_id}) from e
 
 
@@ -248,7 +324,7 @@ def _open_maintenance(operation_id, power_plan, declared, planned_outage):
         raise
     except Exception as error:
         raise ValueError(f"The host is cordoned, but its maintenance could not be recorded ({str(error)[:120]}). "
-                         "Uncordon it by hand when you are done") from error
+                         "Uncordon it manually when the work is done.") from error
 
 
 def send_handoff(operation_id, power_plan, steps, rep, report):
@@ -265,7 +341,7 @@ def send_handoff(operation_id, power_plan, steps, rep, report):
         claim, _ = homestead_running_on()
         replicas = int((kget(path).get("spec") or {}).get("replicas", 1) or 1)
     except Exception as error:
-        report("verifying", 15, f"Homestead cannot hand the last step to the host ({str(error)[:160]}); sending the {action} directly")
+        report("verifying", 15, f"Homestead cannot hand the last step to the host ({str(error)[:160]}). Sending the {action} directly.")
         return NODE_ACTIONS._send_power(node, action, steps, rep, report)
     spec = own.get("spec") or {}
     pod_name = f"homestead-handoff-{action}-{int(time.time()) % 100000}"
@@ -282,19 +358,19 @@ def send_handoff(operation_id, power_plan, steps, rep, report):
                                      "securityContext": {"privileged": True, "runAsUser": 0, "runAsGroup": 0},
                                      "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"memory": "128Mi"}}}]}}
     # The helper's identity is on the job before it exists, as for any power helper.
-    report("sending", 20, "Handing the last step to a helper on the host; power has not been sent",
+    report("sending", 20, "Handing the last step to a helper on the host. Nothing has been sent to the host yet",
            helper_pod=pod_name, helper_namespace=SELF.NS, handoff=True, started_epoch=time.time())
     receipt = ksend("POST", f"/api/v1/namespaces/{SELF.NS}/pods", body)
     meta = (receipt or {}).get("metadata") or {}
     if not meta.get("uid") or meta.get("name") != pod_name:
-        raise ValueError("The host helper was not confirmed; inspect it before retrying")
-    report("observing", 20, f"Homestead is stopping so its data volume detaches; the helper on the host then sends the {action}. "
-           "This page is offline until the host is back", helper_uid=meta["uid"])
+        raise ValueError("The host helper was not confirmed. Check it before trying again.")
+    report("observing", 20, f"Homestead is stopping so that its data volume is released. The helper on the host then sends the {action}. "
+           "This page is offline until the host is back.", helper_uid=meta["uid"])
     # Homestead stops last, marked like anything else held for the host, so
     # the helper starts it again - and only while that mark is the job's.
     ksend("PATCH", path, {"metadata": {"annotations": {HOLD.HELD_BY: operation_id, HOLD.HELD_AS: str(replicas)}},
                           "spec": {"replicas": 0}}, ctype="application/merge-patch+json")
-    steps.append(f"handed the {action} to {pod_name}; Homestead stopped so its data volume detaches")
+    steps.append(f"handed the {action} to {pod_name}, and Homestead stopped so that its data volume is released")
     return {"ok": True, "node": node, "action": action, "steps": steps, "helper_pod": pod_name, "quorum": rep}
 
 
@@ -308,10 +384,33 @@ def hold_for_power(operation_id, power_plan, progress):
     moving = [i for i in items if i["kind"] == "VirtualMachine" and picks.get(i["id"]) == "move"]
     if not waiting and not moving:
         return False
-    progress("holding", 8, f"Stopping {len(waiting)} app(s) and VM(s) to wait for the host"
-             + (f", moving {len(moving)} VM(s)" if moving else "") + "; power has not been sent")
-    held = [HOLD.stop(item, operation_id) for item in waiting]
-    progress("holding", 8, "Waiting for them to stop; power has not been sent", held=held)
+    stopping = (f"Stopping {len(waiting)} app(s) and VM(s) to wait for the host"
+                + (f", moving {len(moving)} VM{'' if len(moving) == 1 else 's'}" if moving else "") + ". Nothing has been sent to the host yet")
+    progress("holding", 8, stopping)
+    # The whole list goes on the job once, before the first app is touched,
+    # and joins what an earlier pass of this job already recorded, never
+    # replacing it: a pass that dies part way must not drop an app an earlier
+    # one stopped (#1321). Restore reads how each ran from its own mark, so
+    # "was" waits until the stop says.
+    held = list(_held_by(operation_id))
+    before = {_key(i) for i in held}
+    held += [{**item, "was": None} for item in waiting if _key(item) not in before]
+    progress("holding", 8, stopping, held=held)
+    done = set()
+    for item in waiting:
+        try:
+            result = HOLD.stop(item, operation_id)
+        except ValueError:
+            # A refusal comes before any write (another job's mark, a
+            # StatefulSet that would lose its claims): what this pass listed
+            # but has not stopped was never touched, so it goes off the list
+            # again. What an earlier pass stopped stays: that hold is real.
+            held = [i for i in held if _key(i) in before or _key(i) in done]
+            progress("holding", 8, stopping, held=held)
+            raise
+        done.add(_key(item))
+        held = [result if _key(i) == _key(item) else i for i in held]
+    progress("holding", 8, "Waiting for them to stop. Nothing has been sent to the host yet", held=held)
     if moving:
         # A resumed job finds some already moved: only what is still here moves.
         here = {((v.get("metadata") or {}).get("namespace"), (v.get("metadata") or {}).get("name"))
@@ -331,7 +430,7 @@ def hold_for_power(operation_id, power_plan, progress):
         if time.monotonic() >= deadline:
             raise ValueError("These did not stop or move within 10 minutes: " + ", ".join(pending[:6])
                              + ". What was stopped stays stopped until this job is released or the host is back")
-        progress("holding", 8, "Waiting to stop or move: " + ", ".join(pending[:6]) + "; power has not been sent")
+        progress("holding", 8, "Waiting to stop or move: " + ", ".join(pending[:6]) + ". Nothing has been sent to the host yet")
         time.sleep(3)
 
 
@@ -423,9 +522,9 @@ def send_reviewed_power(power_plan, force=False, background=False):
          # What a resumed job needs: the reviewed plan, and which replica runs it.
          "plan": power_plan, "worker": POD_NAME, "worker_restarts": own_restarts(),
          "phase": "reviewed", "phase_at": time.time(), "started_epoch": time.time()},
-        "Planned whole-cluster outage; recording it without cordon or drain" if planned_outage and action == "maintenance" else
-        "Planned whole-cluster outage; sending without cordon or drain" if planned_outage else
-        "Forced by an admin; sending without cordon or drain" if force else "Host impact reviewed; preparing cordon and drain")
+        "Planned whole-cluster outage. Recording it without a cordon or drain." if planned_outage and action == "maintenance" else
+        "Planned whole-cluster outage. Sending without a cordon or drain." if planned_outage else
+        "Forced by an admin. Sending without a cordon or drain." if force else "Effect on the host reviewed. Preparing the cordon and drain.")
     if not background:
         result = run_power_job(operation["id"], power_plan, force)
         result["operation"] = operation
@@ -499,7 +598,7 @@ def resume_power_job(item):
     def claim_then_run():
         try:
             OPS.record_phase(item["id"], ref.get("phase", "draining"), item.get("progress", 10),
-                             "Homestead restarted or moved while preparing this host; carrying on", worker=POD_NAME,
+                             "Homestead restarted or moved while preparing this host. Continuing.", worker=POD_NAME,
                              worker_restarts=own_restarts(), expect_worker=ref.get("worker"), expect_phase=POWER.BEFORE_SEND)
         except Exception:
             with _POWER_RESUME_LOCK:
@@ -575,7 +674,7 @@ def _unattended_plan(node, allow_single_copy):
         stays.append("some workloads have no other host to run on")
     hold = power_plan.get("hold") or []
     if any(i["kind"] == "VirtualMachine" for i in hold):
-        stays.append("Running VMs are on this host; migrate or stop them and review again")
+        stays.append("Running VMs are on this host. Migrate or stop them and review again.")
     waits = [f"{i['ns']}/{i['name']}" for i in hold if i["default"] != "move"]
     if waits:
         stays.append("These would have to stop and wait for the host: " + ", ".join(waits[:6]))
@@ -642,7 +741,7 @@ def _declared_request(body):
     if not 1 <= len(reason) <= 120 or not reason.isprintable():
         raise ValueError("Give a reason of 1 to 120 printable characters")
     if reason.casefold() in {word.casefold() for word in HISTORY.RESERVED_REASONS}:
-        raise ValueError(f"\"{reason}\" is what Homestead calls its own maintenance; give another reason")
+        raise ValueError(f"\"{reason}\" is the name Homestead uses for its own maintenance. Give another reason.")
     return {"reason": reason, "hours": declared_hours(body.get("hours"))}
 
 
@@ -660,28 +759,30 @@ def _send_power(request):
         declared = _declared_request(b)
     running = active_power_job(b.get("node"))
     if running:
-        return ROUTER.Reply(409, {"error": "A power job for this host is still running; follow it instead of sending another",
+        return ROUTER.Reply(409, {"error": "A restart or shutdown of this host is still running. Follow it instead of sending another.",
                                   "operation": running})
     power_plan = POWER.plan(b["node"], b["action"], force=force)
     if not power_plan["ready"]:
         return ROUTER.Reply(409, {"error": "; ".join(power_plan["blockers"]), "plan": power_plan})
     if b.get("review_token") != power_plan["review_token"]:
-        return ROUTER.Reply(409, {"error": "host impact changed; review the plan again", "plan": power_plan})
+        return ROUTER.Reply(409, {"error": "The effect on the host changed. Review the plan again.", "plan": power_plan})
     if power_plan.get("planned_outage") and b.get("allow_cluster_outage") is not True:
-        return ROUTER.Reply(409, {"error": "acknowledge the whole-cluster outage before host power control",
+        return ROUTER.Reply(409, {"error": "Confirm the whole-cluster outage before restarting or shutting down the host",
                                   "plan": power_plan})
-    power_plan["choices"] = HOLD.choose(power_plan.get("hold") or [], b.get("choices") or {})
+    # Forced, nothing is stopped or moved first (hold=None): what has no option is not asked to choose.
+    power_plan["choices"] = HOLD.choose([i for i in power_plan.get("hold") or [] if i["options"] or not force],
+                                        b.get("choices") or {})
     stranded = {(w["ns"], w["name"]) for w in power_plan["stranded"]}
     if any((i["ns"], i["name"]) in stranded and power_plan["choices"].get(i["id"]) == "move"
            for i in power_plan.get("hold") or []) and not b.get("allow_stranded"):
         return ROUTER.Reply(409, {"error": "some workloads have no eligible failover host", "plan": power_plan})
     if power_plan["requires_data_ack"] and not b.get("allow_data_risk"):
-        return ROUTER.Reply(409, {"error": "acknowledge the volume risk before host power control", "plan": power_plan})
+        return ROUTER.Reply(409, {"error": "Confirm the volume risk before restarting or shutting down the host", "plan": power_plan})
     # Each drain blocker the review named, acknowledged by its id: no more, no fewer.
     given = b.get("allow_drain_blockers") or []
     if (not isinstance(given, list) or
             set(map(str, given)) != {row["id"] for row in power_plan.get("drain_blockers") or []}):
-        return ROUTER.Reply(409, {"error": "acknowledge each drain blocker (or remove the orphan records) before host power control",
+        return ROUTER.Reply(409, {"error": "Confirm each drain blocker, or remove the orphaned records, before restarting or shutting down the host",
                                   "plan": power_plan})
     if declared:
         power_plan["declared"] = declared

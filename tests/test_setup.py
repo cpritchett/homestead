@@ -1,5 +1,6 @@
 """The setup guide's memory: skips per person or for the cluster, never 'done'."""
 import io
+import os
 import json
 import sys
 import tempfile
@@ -143,6 +144,17 @@ class ReplicaTests(unittest.TestCase):
             route.handler(request)
         self.assertNotEqual(keys[0], keys[1], "the view cached before the skip is not the one answered after it")
         self.assertIn("hostname", SETUP.skips("ada"))
+
+
+class StampTests(unittest.TestCase):
+    def test_the_stamp_comes_from_an_open_file_not_a_stat_of_its_path(self):
+        """stat() of a path is answered from the attribute cache on NFS (#1320)."""
+        folder = tempfile.mkdtemp()
+        keep_bound(self, SETUP)
+        SETUP.bind(folder)
+        SETUP.skip("hostname", True, "ada", admin=True)
+        with mock.patch.object(os, "stat", side_effect=OSError("answered from the attribute cache")):
+            self.assertGreater(SETUP.stamp(), 0)
 
 
 class UniFiSetupStateTests(unittest.TestCase):
@@ -296,6 +308,33 @@ class NetworkSetupStateTests(unittest.TestCase):
                 self.assertEqual(code != 404, "error" in step)
         self.read.side_effect = RuntimeError("network inventory unavailable")
         self.assertIn("error", self.state()["lan"])
+
+    def test_a_failed_read_of_the_probe_keeps_the_last_answer_and_says_so(self):
+        import homestead_probe as PROBE
+        answers = iter(["homestead-nodeprobe", None, "", None])
+        patch = mock.patch.object(PROBE, "installed", side_effect=lambda: next(answers))
+        patch.start(); self.addCleanup(patch.stop)
+        # Reset what the guide remembers by answering "not installed" (cleanups run last-in first).
+        self.addCleanup(lambda: (setattr(PROBE.installed, "side_effect", lambda: ""), SETUP.welcome("admin")))
+        self.assertEqual({"done": True}, SETUP.welcome("admin")["steps"]["probe"])
+        step = SETUP.welcome("admin")["steps"]["probe"]
+        self.assertTrue(step["done"], "an unread probe is not a removed one")
+        self.assertIn("error", step)
+        self.assertEqual({"done": False}, SETUP.welcome("admin")["steps"]["probe"], "a clean 404 answer still says not done")
+        step = SETUP.welcome("admin")["steps"]["probe"]
+        self.assertFalse(step["done"])
+        self.assertIn("error", step)
+
+    def test_an_unread_probe_names_the_error_and_a_way_out(self):
+        import homestead_probe as PROBE
+        for failure, words in ((urllib.error.HTTPError("/ds", 403, "Forbidden", None, None), "HTTP 403"),
+                               (TimeoutError("timed out"), "timed out")):
+            with self.subTest(words=words):
+                with mock.patch.object(PROBE, "kget", side_effect=failure):
+                    error = SETUP.welcome("admin")["steps"]["probe"]["error"]
+                self.assertIn(f"({words})", error)
+                self.assertIn("Check Homestead's permissions and try again.", error)
+                self.assertNotIn("could not check", error, "the callout title already says it")
 
     def test_smb_needs_an_installed_enabled_server_but_does_not_claim_client_access(self):
         for installed, enabled, expected in ((False, False, False), (False, True, False), (True, False, False), (True, True, True)):

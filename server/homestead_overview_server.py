@@ -46,6 +46,7 @@ import homestead_mcp as MCP
 import homestead_names as NAMES
 import homestead_network_inventory as INV
 import homestead_vip_registry as REG
+import homestead_node_probes as PROBES
 import homestead_nodes as NODES
 import homestead_operations as OPS
 import homestead_outage as OUTAGE
@@ -53,8 +54,10 @@ import homestead_outage_carry as OUTAGE_CARRY
 import homestead_outage_sweep as OUTAGE_SWEEP
 import homestead_page_snapshot as PAGES
 import homestead_place as PLACE
+import homestead_self_data_placement as SELF_PLACEMENT
 import homestead_portal as PORTAL
 import homestead_ports as PORTS
+import homestead_probe as PROBE
 import homestead_push as PUSH
 import homestead_timeline_summary as SUMMARY
 import homestead_recovery as RECOVERY
@@ -239,7 +242,7 @@ def set_uptime_setting(b):
         w = next((w for w in cached("wl", 5, WORKLOADS.get_workloads) if w["ns"] == ns and w["name"] == name), None)
         published = {int(p["port"]) for p in (w or {}).get("ports") or [] if p.get("port")}
         if w is not None and str(port).isdigit() and int(port) not in published:
-            raise ValueError(f"{name} does not publish port {port}; choose one of "
+            raise ValueError(f"{name} does not publish port {port}. Choose one of "
                              + (", ".join(str(p) for p in sorted(published)) or "its ports"))
     value = UPTIME.check_setting(b.get("mode"), b.get("path"), port)
     ksend("PATCH", f"/apis/apps/v1/namespaces/{ns}/deployments/{name}",
@@ -296,6 +299,22 @@ KEPT_SECONDS = 30
 _looked = [0.0]
 
 
+def _watchdog_facts():
+    """What the probes' watchdogs salvaged; None while the probes could not be
+    read, so a salvage already raised is held rather than cleared."""
+    if not PROBES.running():
+        # No loop reading them on this replica: read them now, as the
+        # other sources read the cluster.
+        try:
+            PROBES.run_round()
+        except Exception:
+            return None
+    temps = NODES.node_temps(wait=False, unreachable=True)
+    if not temps and PROBES.unread():
+        return None
+    return PROBE.watchdog_alert_facts(temps)
+
+
 def _alert_sources():
     """What each source sees now; None where it could not look."""
     results = {}
@@ -318,6 +337,9 @@ def _alert_sources():
     take("capacity", lambda: LHCAP.alert_facts(MODULE_ROUTES.page("lhcap", LHCAP.status, 15)))
     take("detached-copies", lambda: LHREBUILD.alert_facts(cached("lhrebuild", 30, LHREBUILD.status)))
     take("held-volumes", lambda: LHCAP.held_alert_facts(LHCAP.held_status()))
+    take("self-data-placement", lambda: SELF_PLACEMENT.alert_facts(cached("self-data-placement", 60, SELF_PLACEMENT.status)))
+    take("salvage-blocked", lambda: LHCAP.salvage_alert_facts(cached("salvage-blocked", 60, LHCAP.salvage_status)))
+    take("watchdog", _watchdog_facts)
     take("disks", lambda: DISKS.alert_facts(cached("disks", keep, DISKS.inventory)))
     take("hostos", HOST_OS.alert_facts)
     take("ports", lambda: PORTS.alert_facts(cached("ports", keep, NODES.ports_report)))
@@ -370,23 +392,27 @@ def push_alerts(fresh):
                      urgency="high" if urgent else "normal")
 
 
-# Whether Longhorn's policy for a down node has been settled (LHCAP.ensure_node_down).
+# Whether Longhorn's recovery defaults have been settled (LHCAP.ensure_recovery_defaults).
 _node_down_settled = [False]
+RECOVERY_WORDS = {LHCAP.NODE_DOWN: "apps with storage now move off a failed host",
+                  LHCAP.RWX_FAST: "network shares now restart quickly after a host failure",
+                  LHCAP.REPLENISH: "Longhorn now waits an hour for a failed host before copying its data again"}
 
 
 def _settle_node_down():
-    """Once: a failed host lets go of its volumes, so an app set to move does
-    (LHCAP.NODE_DOWN_RELEASE). Harvester keeps Longhorn's settings itself."""
+    """Once: Longhorn's defaults that keep a failed host's apps and shares
+    down, or copy all its data again after a short outage, become Homestead's
+    (LHCAP.RECOVERY_DEFAULTS). Harvester keeps Longhorn's settings itself."""
     if _node_down_settled[0]:
         return
     if cached(CLUSTER.VERSION_KEY, 15, CLUSTER.harvester_version):
         _node_down_settled[0] = True
         return
-    changed = LHCAP.ensure_node_down()
-    if changed is not None:
-        _node_down_settled[0] = True
-    if changed:
-        print("longhorn: pods on a failed node are now deleted, so their volumes can attach elsewhere", flush=True)
+    results = LHCAP.ensure_recovery_defaults()
+    _node_down_settled[0] = all(result is not None for result in results.values())
+    for name, changed in results.items():
+        if changed:
+            print(f"longhorn: {RECOVERY_WORDS.get(name, name)}", flush=True)
 
 
 def _alerts_loop():
@@ -630,7 +656,7 @@ def _alerts_delivered(request):
     b = request.body
     endpoint, cursor = str(b.get("endpoint") or ""), b.get("latest")
     if not PUSH.mine(request.user, endpoint):
-        return MODULE_ROUTES.Reply(404, {"error": "This notification device is not registered to your account."})
+        return MODULE_ROUTES.Reply(404, {"error": "This notification device is not registered to this account."})
     if type(cursor) is not int or cursor < 0 or cursor > ALERTS.log(limit=0)["latest"]:
         return MODULE_ROUTES.Reply(400, {"error": "Invalid notification cursor."})
     PUSH.advance(request.user, endpoint, cursor)
@@ -770,13 +796,13 @@ def guard_self(ns, name, stopping=False, confirmed=False, renaming=False, deleti
     if HOSTACCESS.role() not in (None, "admin"):
         raise PermissionError("only an admin can change Homestead itself")
     if deleting:
-        raise ValueError("Homestead cannot delete itself from its own page - that removes this page for good. "
-                         "Use helm uninstall, or kubectl, if that is what you want")
+        raise ValueError("Homestead cannot delete itself from its own page, because that removes this page for good. "
+                         "Use helm uninstall or kubectl if that is the intent.")
     if renaming:
         raise ValueError("Homestead cannot rename itself: its permissions, Service and data are tied to its name")
     if moving:
-        raise ValueError("Homestead's own data moves from Settings > About > Redundancy, which restarts it safely; "
-                         "a storage move here would stop the page doing the move")
+        raise ValueError("Homestead's own data moves from Settings > About > Redundancy, which restarts it safely. "
+                         "A storage move here would stop the page doing the move.")
     if stopping and not confirmed:
         raise ValueError(self_stop_warning())
 

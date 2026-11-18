@@ -78,7 +78,7 @@ REST = [
     (DISK_V2, {DISK_V2.KIND}, {DISK_V2.KIND}),
     (DISKS, {"disk-retire"}, set()),
     (HELM, {"helm"}, set()),
-    (ADDONS, {"multus"}, set()),
+    (ADDONS, {"multus", "addon-remove"}, {"addon-remove"}),
     (AUTOUPDATE, {AUTOUPDATE.KIND}, set()),
     (RESTORE_TEST, {RESTORE_TEST.KIND}, {RESTORE_TEST.KIND}),
     (WEEKLY_TRIM, {WEEKLY_TRIM.KIND}, set()),
@@ -174,9 +174,10 @@ class RestKindTests(unittest.TestCase):
         for module, _, _ in REST:
             module.register(ops)
         item, read = {"id": "j1", "ref": {}}, object()
-        with mock.patch.object(KUBE, "kget", read):
+        send = object()
+        with mock.patch.object(KUBE, "kget", read), mock.patch.object(KUBE, "ksend", send):
             for module, name, kind, args in [
-                    (VM_POWER_JOB, "status", "vm-power", (item, read)),
+                    (VM_POWER_JOB, "status", "vm-power", (item, read, send)),
                     (IMPORT_JOB, "status", IMPORT_JOB.KIND, (item, read)),
                     (RENAME, "status", RENAME.KIND, (item, ops)),
                     (AUTOUPDATE, "resolve", AUTOUPDATE.KIND, (item, ops.checkpoint)),

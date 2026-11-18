@@ -16,6 +16,9 @@ CONTROLLER = "homestead-snapshot-controller"
 VERSION = "v8.6.0"
 UPSTREAM = f"https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/{VERSION}"
 CRDS = ("volumesnapshots", "volumesnapshotcontents", "volumesnapshotclasses")
+# The restore job's id, on the pair its restore made: what lets the leader's
+# sweep remove that pair, and no other, once the job ended (discard_ended).
+STAMP = NAMES.key("restore-id")
 kget = ksend = None
 
 
@@ -66,7 +69,7 @@ def support():
                        and not (d.get("metadata") or {}).get("deletionTimestamp") for d in snapshotters)
     if set(CRDS) <= served and ready and not driver_ready:
         return {"ready": False, "can_install": False, "waiting": True,
-                "message": "Waiting for Longhorn's CSI snapshotter; repair its deployment if it is missing or unavailable"}
+                "message": "Waiting for Longhorn's CSI snapshotter. Repair its deployment if it is missing or unavailable."}
     if set(CRDS) <= served and ready and driver_ready:
         return {"ready": True, "can_install": False, "message": "CSI snapshots are ready"}
     if deployments:
@@ -75,7 +78,7 @@ def support():
     platform = ADDONS.platform(True)
     can_install = bool(platform.get("helm_controller") and not platform.get("harvester"))
     message = ("CSI snapshot support will be installed before restoring or stopping the source"
-               if can_install else "CSI snapshots need a snapshot controller and the v1 snapshot CRDs; install or repair them through your cluster platform")
+               if can_install else "CSI snapshots need a snapshot controller and the v1 snapshot CRDs. Install or repair them through the cluster's own tools.")
     return {"ready": False, "can_install": can_install, "message": message}
 
 
@@ -109,7 +112,7 @@ def ensure_support():
         manifests.append(re.sub(r"(registry\.k8s\.io/sig-storage/snapshot-controller:)v[\d.]+", rf"\g<1>{VERSION}", manifest))
     ADDONS._post_chart(CONTROLLER, {"targetNamespace": "kube-system",
         "chartContent": ADDONS.chart_archive(CONTROLLER, VERSION, "\n---\n".join(manifests), "")})
-    return {**checked, "message": "Installing CSI snapshot support; the source stays unchanged until it is ready"}
+    return {**checked, "message": "Installing CSI snapshot support. The source does not change until it is ready."}
 
 
 def _owned(obj):
@@ -117,12 +120,18 @@ def _owned(obj):
     return labels.get(OWNER) == "homestead" and labels.get(LABEL) == "true"
 
 
-def _ensure(path, body):
+def _ensure(path, body, stamp=None):
+    """The object, made with stamp's annotations too when it is not there.
+    stamp is not compared: a pair an older Homestead made has none."""
     name = body["metadata"]["name"]
     existing = KUBE.get_optional(f"{path}/{name}", read=kget)
     if existing is None:
+        made = body
+        if stamp:
+            made = {**body, "metadata": {**body["metadata"], "annotations": {
+                **(body["metadata"].get("annotations") or {}), **stamp}}}
         try:
-            return ksend("POST", path, body)
+            return ksend("POST", path, made)
         except urllib.error.HTTPError as error:
             if error.code != 409:
                 raise
@@ -147,21 +156,24 @@ def import_backup(namespace, name, backup, source_volume, url, volume_mode, atte
     snapshot_name = f"homestead-restore-{digest}"
     labels = {OWNER: "homestead", LABEL: "true"}
     annotations = {"homestead.io/restore-pvc": name, "homestead.io/restore-namespace": namespace}
+    stamp = {}
     if re.fullmatch(r"[0-9a-f]{12}", str(attempt)):
         annotations[NAMES.key("move-id")] = attempt
+    elif attempt:
+        stamp = {STAMP: str(attempt)}
     content = _ensure(f"{API}/volumesnapshotcontents", {
         "apiVersion": "snapshot.storage.k8s.io/v1", "kind": "VolumeSnapshotContent",
         "metadata": {"name": snapshot_name, "labels": labels, "annotations": annotations},
         "spec": {"driver": "driver.longhorn.io", "deletionPolicy": "Retain", "sourceVolumeMode": volume_mode,
                  "source": {"snapshotHandle": f"bak://{source_volume}/{backup}"},
-                 "volumeSnapshotRef": {"name": snapshot_name, "namespace": namespace}}})
+                 "volumeSnapshotRef": {"name": snapshot_name, "namespace": namespace}}}, stamp)
     snapshot = _ensure(f"{API}/namespaces/{namespace}/volumesnapshots", {
         "apiVersion": "snapshot.storage.k8s.io/v1", "kind": "VolumeSnapshot",
         "metadata": {"name": snapshot_name, "namespace": namespace, "labels": labels, "annotations": annotations},
-        "spec": {"source": {"volumeSnapshotContentName": snapshot_name}}})
+        "spec": {"source": {"volumeSnapshotContentName": snapshot_name}}}, stamp)
     bound_uid = (content.get("spec", {}).get("volumeSnapshotRef") or {}).get("uid")
     if bound_uid and bound_uid != snapshot.get("metadata", {}).get("uid"):
-        raise ValueError("Restore snapshot content is bound to an earlier snapshot; start a new restore attempt")
+        raise ValueError("The restore's snapshot content is bound to an earlier snapshot. Start a new restore.")
     for obj in (content, snapshot):
         problem = ((obj.get("status") or {}).get("error") or {}).get("message")
         if problem:
@@ -194,7 +206,7 @@ def finish_resize(pvc, cfg):
         ksend("PATCH", f"/api/v1/namespaces/{meta['namespace']}/persistentvolumeclaims/{meta['name']}",
               {"metadata": {"resourceVersion": meta["resourceVersion"]},
                "spec": {"resources": {"requests": {"storage": str(target)}}}}, ctype="application/merge-patch+json")
-        return "running", 96, f"Backup restored; expanding the volume to {cfg['size_gb']} GiB"
+        return "running", 96, f"Backup restored. Growing the volume to {cfg['size_gb']} GiB."
     capacity = RESOURCES.quantity((pvc.get("status") or {}).get("capacity", {}).get("storage"), "storage")
     if capacity >= target:
         return "succeeded", 100, f"Backup restored and volume expanded to {cfg['size_gb']} GiB"
@@ -203,8 +215,8 @@ def finish_resize(pvc, cfg):
     if pending and spec.get("volumeName"):
         pv = kget(f"/api/v1/persistentvolumes/{spec['volumeName']}")
         if RESOURCES.quantity((pv.get("spec") or {}).get("capacity", {}).get("storage"), "storage") >= target:
-            return "succeeded", 100, "Backup restored and disk expanded; the filesystem grows when it is next mounted"
-    return "running", 97, "Backup restored; waiting for volume expansion"
+            return "succeeded", 100, "Backup restored and disk grown. The filesystem grows when it is next mounted."
+    return "running", 97, "Backup restored. Waiting for the volume to grow."
 
 
 def cleanup():
@@ -283,6 +295,49 @@ def discard(namespace, pvc_name, snapshot_name=None):
         if _remove_pair(content, namespace, ref):
             removed.append(content["metadata"]["name"])
     return removed
+
+
+def discard_ended(restore_ids, budget=50, guard=None):
+    """Remove the pair each of these ended restore jobs made, found by the
+    restore id it stamped on it, as discard() does: kept while a live claim
+    of its name restores from it. guard(restore_id, remove), when given, runs
+    remove() only while that job is still ended (a resumed restore reuses its
+    pair) and answers None otherwise. (removed names, the ids a pair of is
+    still there and may go later); None when the snapshot API is not served.
+    A pair that is not that job's after all is left and not counted. A pair
+    with no stamp (made before it) is never touched."""
+    if KUBE.get_optional(API, read=kget) is None:
+        return None
+    removed, left = [], set()
+    for content in _items(f"{API}/volumesnapshotcontents?labelSelector={LABEL}%3Dtrue"):
+        meta = content.get("metadata") or {}
+        annotations = meta.get("annotations") or {}
+        restore_id = annotations.get(STAMP)
+        namespace, pvc_name = annotations.get("homestead.io/restore-namespace"), annotations.get("homestead.io/restore-pvc")
+        if restore_id not in restore_ids or not _owned(content) or not namespace or not pvc_name:
+            continue
+        if len(removed) >= budget:
+            left.add(restore_id)
+            continue
+        def remove():
+            return discard(namespace, pvc_name, meta.get("name"))
+        gone = guard(restore_id, remove) if guard else remove()
+        if gone:
+            removed += gone
+        elif gone is None or _restored_from(namespace, pvc_name, content):
+            left.add(restore_id)
+    return removed, left
+
+
+def _restored_from(namespace, pvc_name, content):
+    """A live claim of that name restores from this content's snapshot."""
+    claim = KUBE.get_optional(f"/api/v1/namespaces/{namespace}/persistentvolumeclaims/{pvc_name}", read=kget)
+    if not claim or (claim.get("metadata") or {}).get("deletionTimestamp"):
+        return False
+    source = (claim.get("spec") or {}).get("dataSource") or {}
+    ref = (content.get("spec") or {}).get("volumeSnapshotRef") or {}
+    return (source.get("apiGroup") == "snapshot.storage.k8s.io" and source.get("kind") == "VolumeSnapshot"
+            and bool(ref.get("name")) and source.get("name") == ref.get("name"))
 
 
 def _delete(path, obj, version=False):

@@ -303,6 +303,42 @@ def _helmchart(namespace, name):
 def upgrade(cfg):
     namespace, name = str(cfg.get("namespace") or ""), str(cfg.get("name") or "")
     item = _helmchart(namespace, name)
+    meta = item.get("metadata") or {}
+    path = f"/apis/helm.cattle.io/v1/namespaces/{meta.get('namespace')}/helmcharts/{name}"
+    first = (meta.get("uid"), meta.get("generation"))
+    try:
+        return _upgrade(cfg, name, item, path)
+    except urllib.error.HTTPError as error:
+        if error.code != 409:
+            raise
+        error.close()
+    # The Helm controller's status writes move the resourceVersion between the read and
+    # the write, and change nothing anyone decided: read again and write once more, on
+    # the same chart at the same generation only. Not KUBE.put_past_status: it keeps
+    # the fresh read's metadata, and so would drop the settings kept for Cancel.
+    try:
+        fresh = kget(path)
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        error.close()
+        raise ValueError(f"{name} is gone, so nothing was written") from None
+    now = fresh.get("metadata") or {}
+    if now.get("deletionTimestamp"):
+        raise ValueError(f"{name} is being deleted, so nothing was written")
+    # What cannot be read is not taken as unchanged.
+    if not all(first) or (now.get("uid"), now.get("generation")) != first:
+        raise ValueError(f"{name} changed during the upgrade, so nothing was written. Check it and try again.")
+    try:
+        return _upgrade(cfg, name, fresh, path)
+    except urllib.error.HTTPError as error:
+        if error.code != 409:
+            raise
+        error.close()
+    raise ValueError(f"{name} kept being updated during the upgrade. Nothing was written. Try again in a moment.")
+
+
+def _upgrade(cfg, name, item, path):
     # The dialog sends the generation it read, so an upgrade never puts back
     # a version or values changed since it opened (by another admin, kubectl
     # or GitOps). Not resourceVersion: the Helm controller's status writes
@@ -310,7 +346,7 @@ def upgrade(cfg):
     read = cfg.get("generation")
     now = (item.get("metadata") or {}).get("generation", "")
     if read is not None and str(read) != str(now):
-        raise ValueError(f"{name} changed since this dialog opened; open it again to see the change, then upgrade")
+        raise ValueError(f"{name} changed since this dialog opened. Open it again to see the change, then upgrade.")
     spec = item.setdefault("spec", {})
     before = settings(item)
     if "version" in cfg:
@@ -333,7 +369,7 @@ def upgrade(cfg):
     # back. It holds nothing the chart's own spec does not already show.
     item.setdefault("metadata", {}).setdefault("annotations", {})[PREVIOUS_SPEC] = json.dumps(before, separators=(",", ":"))
     earlier = _earlier_job(home, f"helm-install-{name}")
-    written = (ksend("PUT", f"/apis/helm.cattle.io/v1/namespaces/{home}/helmcharts/{name}", item) or {}).get("metadata") or {}
+    written = (ksend("PUT", path, item) or {}).get("metadata") or {}
     # Which chart this upgrade wrote, for the job: what it may put back later is
     # this one, as this upgrade left it. Only spec changes move the generation.
     return {"ok": True, "detail": f"{name} is being upgraded by the Helm controller",
@@ -342,7 +378,7 @@ def upgrade(cfg):
 
 
 def no_change_words(name):
-    return f"This upgrade changed none of {name}'s settings, so nothing ran; if its last upgrade failed, it still has"
+    return f"This upgrade changed none of {name}'s settings, so nothing ran. If its last upgrade failed, it still has"
 
 
 def settings(item):
@@ -392,7 +428,7 @@ def uninstall(namespace, name):
     # uninstall has run: then the chart going is proof that it did. The uid tells
     # that chart from one made again under its name.
     meta = item.get("metadata") or {}
-    return {"ok": True, "detail": f"{name} is being uninstalled; volumes its chart kept are left in place",
+    return {"ok": True, "detail": f"{name} is being uninstalled. Volumes its chart kept are left in place.",
             "chart": {"namespace": home, "chart_uid": meta.get("uid", ""), "uninstall_seen": bool(meta.get("finalizers")),
                       "earlier_job": earlier}}
 
@@ -499,7 +535,7 @@ def _no_job(item, ref, earlier=False):
         if action == "uninstall":
             again = ref.get("chart_made_again")
             if ref.get("uninstall_seen"):
-                return "succeeded", 100, f"Helm removed {gone}" + ("; a chart of that name has been made since" if again else "")
+                return "succeeded", 100, f"Helm removed {gone}" + (". A chart with that name has been created since" if again else "")
             return "failed", 5, (f"The HelmChart {gone} {'was removed and made again' if again else 'is gone'}, but Homestead "
                                  "did not see its uninstall run. The Helm page shows whether its release is still there")
         ref["chart_gone"] = True   # the job list reads no chart: it offers nothing to put back on this
@@ -510,16 +546,65 @@ def _no_job(item, ref, earlier=False):
     what = (f"did not replace its earlier job {ref['name']} in {ref['namespace']} within" if earlier
             else f"had no job {ref['name']} in {ref['namespace']} for")
     return "failed", 5, (f"The Helm controller {what} {JOB_MISSING_LIMIT // 60} minutes, so Homestead has stopped "
-                         "following it. Check that the controller is running; the Helm page shows what is installed")
+                         "following it. Check that the controller is running. The Helm page shows what is installed.")
 
 
-def _job_failed(job):
+def job_failed(job):
     """Whether the Job itself has ended failed. Its `failed` count does not say: it
     counts lost pods, and the Job goes on making new ones. The controller's Jobs
     restart a failing container in its own pod, so a chart that fails adds nothing to
-    that count; only this condition covers both."""
+    that count; only this condition covers both. Platform upgrades read it too."""
     return any(condition.get("type") == "Failed" and condition.get("status") == "True"
                for condition in (job.get("status") or {}).get("conditions") or [])
+
+
+# Container restarts in the Job's own pod that read as a chart that keeps failing,
+# not a single slip: the kubelet's back-off makes these minutes apart.
+FAILING_RESTARTS = 3
+# Failed tries after which a Helm job ends as failed, so its put-back is offered
+# (Andreas, 10 Nov). The Job itself is left alone and Kubernetes keeps trying it.
+GIVE_UP_RESTARTS = 5
+
+
+def failing_words(tries, job_name, namespace):
+    return (f"Helm keeps failing: {tries} tries so far, and Kubernetes keeps trying. "
+            f"The log of the {job_name} job in {namespace} says why.")
+
+
+def restarts(namespace, job_name, job, read=None):
+    """How many times the Job's container has failed in its pod, or 0. The Job writes
+    Failed only at its backoffLimit (1000 restarts, about 3.5 days at the kubelet's
+    5-minute cap), so only the pod shows a chart that keeps failing. A pod of another
+    Job of that name does not count, and a pod read that fails says nothing."""
+    uid = (job.get("metadata") or {}).get("uid")
+    selector = urllib.parse.quote(f"job-name={job_name}", safe="")
+    try:
+        pods = (read or kget)(f"/api/v1/namespaces/{namespace}/pods?labelSelector={selector}").get("items") or []
+    except (urllib.error.HTTPError, OSError, ValueError):
+        return 0
+    most = 0
+    for pod in pods:
+        owners = (pod.get("metadata") or {}).get("ownerReferences") or []
+        if not uid or not any(owner.get("uid") == uid for owner in owners):
+            continue
+        for container in (pod.get("status") or {}).get("containerStatuses") or []:
+            most = max(most, _failures(container))
+    return most
+
+
+def _failures(container):
+    """Failed tries of one container. Kubernetes counts a restart when the new container
+    starts: while it runs, its restarts are its failures so far; while it waits in
+    back-off after a failure, or has just failed, that failure is one more. Only a
+    non-zero exit is a failure."""
+    count = int(container.get("restartCount") or 0)
+    state = container.get("state") or {}
+    last = (container.get("lastState") or {}).get("terminated") or {}
+    if (state.get("terminated") or {}).get("exitCode"):
+        return count + 1
+    if not last.get("exitCode"):
+        return 0
+    return count + 1 if state.get("waiting") else count
 
 
 def job_status(item):
@@ -542,9 +627,15 @@ def job_status(item):
     status = job.get("status") or {}
     if status.get("succeeded"):
         return "succeeded", 100, "Helm finished"
-    if _job_failed(job):
-        return "failed", 100, f"Helm failed; the {ref['name']} job's log in {ref['namespace']} says why"
+    if job_failed(job):
+        return "failed", 100, f"Helm failed. The log of the {ref['name']} job in {ref['namespace']} says why."
     if status.get("active"):
+        tries = restarts(ref["namespace"], ref["name"], job)
+        if tries >= GIVE_UP_RESTARTS:
+            return "failed", 100, (f"Helm failed {tries} times, so Homestead stopped waiting for it. Kubernetes keeps "
+                                   f"trying it. The log of the {ref['name']} job in {ref['namespace']} says why.")
+        if tries >= FAILING_RESTARTS:
+            return "running", 40, failing_words(tries, ref["name"], ref["namespace"])
         return "running", 40, "Helm is running"
     if status.get("failed"):
         return "running", 10, "A Helm pod failed and Kubernetes is trying again"

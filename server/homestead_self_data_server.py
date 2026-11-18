@@ -17,6 +17,7 @@ import os
 import re
 import time
 import urllib.request, urllib.parse, urllib.error
+import homestead_auth as AUTH
 import homestead_capacity_review as CAPACITY_REVIEW
 import homestead_kube as KUBE
 import homestead_names as NAMES
@@ -96,11 +97,33 @@ def request_scope(method, boot_pending):
         if boot_pending() or not path.startswith("/api/") or progress or path in ("/api/auth/state", "/api/self/data/abandon"):
             return method(handler)
         try:
-            with nullcontext() if get and path not in LONG_GETS else self_data_activity():
+            with _described(handler, path), nullcontext() if get and path not in LONG_GETS else self_data_activity():
                 return method(handler)
         except SELF_DATA_FENCE.Held as error:
             return held_reply(handler, error)
     return guarded
+
+
+SESSION_KINDS = {"/api/node/shell": "terminal", "/api/console": "app-console", "/api/vm/console": "vm-console"}
+
+
+def _described(handler, path):
+    """A session's holder record (#1305): which kind, whose and, for a
+    terminal, on which host - so a data move it holds back names it. The
+    person is read from the sign-in cookie only (none read, no one named);
+    nothing else of the request is kept."""
+    kind = SESSION_KINDS.get(path)
+    if kind is None:
+        return nullcontext()
+    try:
+        token = handler._cookies().get(AUTH.COOKIE)
+        user = (AUTH.verify_token(token) or {}).get("user") if token else None
+    except Exception:
+        user = None
+    host = None
+    if kind == "terminal":
+        host = (urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query).get("node") or [None])[0]
+    return SELF_DATA_FENCE.described(kind, user=user, host=host)
 
 
 def held_reply(handler, error):
@@ -168,6 +191,12 @@ def fit_own_strategy():
         print(f"could not check Homestead's own update strategy: {error}", flush=True)
 
 
+def _own_copies():
+    """How many copies of Homestead its Deployment asks for."""
+    dep = kget(f"/apis/apps/v1/namespaces/{SELF.NS}/deployments/{NAMES.BRAND}")
+    return int((dep.get("spec") or {}).get("replicas") or 1)
+
+
 def self_data_preparation(body, actor, *, start=False):
     """Review or enqueue destination preparation; never switches the app PVC."""
     try:
@@ -178,9 +207,16 @@ def self_data_preparation(body, actor, *, start=False):
             info = homestead_data_volume()
             row = next((r for r in info.get("classes", []) if r["name"] == body.get("storage_class")), None)
             if row is None: raise SELF_DATA_FENCE.Held("Choose an available destination storage class")
+            one_host = body.get("one_host") is True
+            if row.get("current") and not one_host:
+                raise SELF_DATA_FENCE.Held(f"Homestead's data is already on {row['name']}. Choose another class, "
+                                           "or a volume that one host mounts at a time")
+            if one_host and row["shareable"] and _own_copies() > 1:
+                raise SELF_DATA_FENCE.Held("Homestead runs more than one copy, and each needs the volume. "
+                                           "Lower Redundancy to one copy before moving to a volume that one host mounts")
             _, image = _self_data_helper_image(kget, SELF.NS)
             return SELF_DATA_PREPARE.review(kget, SELF.NS, NAMES.BRAND, body, actor=actor, image=image,
-                access_mode="ReadWriteMany" if row["shareable"] else "ReadWriteOnce",
+                access_mode="ReadWriteMany" if row["shareable"] and not one_host else "ReadWriteOnce",
                 threshold=get_app_settings()["thresholds"]["memory"]["critical"], clock=time.time)
         if not start:
             cfg, public, context, _ = reviewed()
@@ -192,11 +228,11 @@ def self_data_preparation(body, actor, *, start=False):
             SELF_DATA_EXECUTE.reconcile_completed(OPS, DATA_DIR, SELF.NS, NAMES.BRAND)
             operation = SELF_DATA_PREPARE.start(body, result, OPS)
             return {"ok": True, "operation": operation, "destination": result[3]["destination"],
-                    "detail": "Preparing the new volume. Homestead stays on its original data until you confirm the final move."}
+                    "detail": "Preparing the new volume. Homestead stays on its original data until the final move is confirmed."}
     except SELF_DATA_FENCE.Held:
         raise
     except Exception:
-        raise SELF_DATA_FENCE.Held("Destination preparation is unavailable. Inspect jobs before retrying; no data volume was deleted") from None
+        raise SELF_DATA_FENCE.Held("The destination preparation is unavailable. Check Jobs before trying again. No data volume was deleted.") from None
 
 
 def self_data_preparation_progress(item):
@@ -223,7 +259,7 @@ def self_data_preparation_state():
             message = item.get("message", "")
             if item["status"] == "succeeded" and ref.get("prepared") and not reusable:
                 message = ("Homestead currently uses this volume. The preparation is complete." if ref["destination"] == info.get("pvc")
-                           else "Prepared for an earlier source volume. It cannot move Homestead's current data; the volume is retained.")
+                           else "Prepared for an earlier source volume, so it cannot move Homestead's current data. The volume is kept.")
             jobs.append({"id": item["id"], "operation": ref["operation"], "destination": ref["destination"],
                 "source": ref["source"]["name"], "storage_class": ref["storage_class"], "node": ref["node"],
                 "status": item["status"], "progress": item.get("progress", 0), "message": message, "prepared": reusable,
@@ -266,7 +302,7 @@ def preview_self_data_move(body, actor):
     except SELF_DATA_FENCE.Held:
         raise
     except Exception:
-        raise SELF_DATA_FENCE.Held("The data move review is unavailable. Nothing was changed; check cluster access and volume readiness") from None
+        raise SELF_DATA_FENCE.Held("The data move review is unavailable. Nothing was changed. Check access to the cluster and whether the volumes are ready.") from None
 
 
 def move_homestead_data(storage_class):
@@ -277,7 +313,7 @@ def _data_move_status(item):
     # Old jobs lack pre-write receipts and a quiesced-copy proof. Reading one
     # after an upgrade must not silently switch claims or report safe success.
     item["ref"]["retain_resources"] = True
-    return "failed", 0, "This older data move needs manual review. Both volumes are retained; no copy, restart or claim switch was requested."
+    return "failed", 0, "This older data move needs a manual review. Both volumes are kept. No copy, restart or volume switch was requested."
 
 
 def _reconcile_permissions():
@@ -429,6 +465,11 @@ def homestead_data_volume(dep=None):
     # then share it: the move is not only for redundancy.
     classes = [{"name": r["name"], "shareable": r["name"] in shared} for r in rows
                if class_selectable(r) and r["name"] != klass]
+    if "ReadWriteMany" in modes and klass in shared:
+        # Its own class again, as a volume one host mounts at a time: a shared
+        # volume needs a share-manager, which an undrained restart can strand
+        # (design 3.1). Offered only with one_host.
+        classes.insert(0, {"name": klass, "shareable": True, "current": True})
     # Data volumes an earlier move left behind: kept until deleted, so they
     # are said out loud rather than found later as a mystery.
     try:
@@ -449,7 +490,7 @@ def _self_data_helper_image(read, ns):
         raise SELF_DATA_FENCE.Held("The running Homestead image is not ready to be used for this move")
     digest_match = re.search(r"(?:^|@|://)(sha256:[a-f0-9]{64})$", statuses[0].get("imageID", ""))
     if not digest_match:
-        raise SELF_DATA_FENCE.Held("The running Homestead image digest is unavailable; wait for it before reviewing")
+        raise SELF_DATA_FENCE.Held("The running Homestead image digest is unavailable. Wait for it before reviewing.")
     return pod, ROLLOUTS._immutable(containers[0]["image"], digest_match.group(1))
 
 
@@ -459,7 +500,7 @@ def _require_no_data_handoff(read, ns):
     except urllib.error.HTTPError as error:
         if error.code == 404: return
         raise
-    raise SELF_DATA_FENCE.Held("An earlier data move record exists; review it before starting another move")
+    raise SELF_DATA_FENCE.Held("A record of an earlier data move exists. Review it before starting another move.")
 
 
 def register(ops):

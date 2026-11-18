@@ -228,7 +228,7 @@ class K3sTests(unittest.TestCase):
         self.assertEqual("rancher/k3s-upgrade", plans[0]["spec"]["upgrade"]["image"])
         self.assertEqual(["prepare", "homestead-server"], plans[1]["spec"]["prepare"]["args"])
         self.assertEqual(("running", "nodes"), (status, item["ref"]["phase"]))
-        self.assertIn("0 of 2 nodes", message)
+        self.assertIn("0 of 2 hosts", message)
         for name in ("node-1", "node-2"):
             self.c.kube.add(node(name, "v1.32.8+k3s1"))
         self.assertEqual("succeeded", C.status(item)[0])
@@ -732,6 +732,47 @@ class ClusterUpgradeEndTests(unittest.TestCase):
         C.cancel_run(self.item(), {})
         self.assertTrue(self.cordoned("node-1"))
 
+    def test_a_host_cordoned_by_hand_while_the_upgrade_prepares_stays_cordoned(self):
+        # #1330: the agent Plan's prepare step holds its pod for minutes before
+        # the cordon step; a person cordons the host then; the job fails later.
+        suc = UpgradeController(self, "node-1", "homestead-agent")
+        suc.start()                        # prepare running, cordon waiting
+        self.c.kube.add({**self.node("node-1"), "spec": cordon(300)})  # a person, 300 s ago
+        suc.cordon_step(ago=200)           # "already cordoned": no new taint
+        suc.fail(ago=60)
+        message = C.cancel_run(self.item(), {})
+        self.assertTrue(self.cordoned("node-1"))
+        self.assertNotIn(self.MARK, self.node("node-1")["metadata"].get("annotations") or {})
+        self.assertIn("node-1 stays cordoned: it was not cordoned by this upgrade's own job", message)
+
+    def test_a_host_cordoned_by_hand_before_the_cordon_step_starts_is_not_claimed(self):
+        # The upgrade ends while its pod still prepares: its cordon step never ran.
+        suc = UpgradeController(self, "node-1", "homestead-agent")
+        suc.start()
+        self.c.kube.add({**self.node("node-1"), "spec": cordon(300)})
+        self.assertEqual({"node-1": "it was not cordoned by this upgrade's own job"},
+                         C._claim(self.item(), lambda _item: None))
+        self.assertNotIn(self.MARK, self.node("node-1")["metadata"].get("annotations") or {})
+
+    def test_a_host_the_cordon_step_cordoned_is_released(self):
+        suc = UpgradeController(self, "node-1", "homestead-agent")
+        suc.start()
+        suc.cordon_step(ago=200)           # the controller's own cordon
+        suc.fail(ago=60)
+        message = C.cancel_run(self.item(), {})
+        self.assertFalse(self.cordoned("node-1"))
+        self.assertIn("uncordoned node-1", message)
+
+    def test_a_cordon_a_moment_before_the_step_start_by_another_clock_still_counts(self):
+        # The taint's time comes from the control plane, the step's from the
+        # host's kubelet: a clock a little behind is still the step's own cordon.
+        suc = UpgradeController(self, "node-1", "homestead-agent")
+        suc.start()
+        suc.cordon_step(ago=200, taint_ago=200 + C.CORDON_CLOCK_SKEW - 1)
+        suc.fail(ago=60)
+        C.cancel_run(self.item(), {})
+        self.assertFalse(self.cordoned("node-1"))
+
     def test_a_v2_clean_up_on_the_host_blocks_its_release(self):
         self.cluster([node("node-1", unschedulable=True)],
                      job("apply-homestead-server-on-node-1", "homestead-server", "node-1", active=1))
@@ -747,6 +788,60 @@ class ClusterUpgradeEndTests(unittest.TestCase):
         self.cluster([node("node-1")])
         plan_ = C.cancel_plan(self.item())
         self.assertTrue(any("uncordon" in line.lower() for line in plan_["undo"]))
+
+
+class UpgradeController:
+    """A small system-upgrade-controller for one host and Plan: it makes the
+    job and its pod, runs the pod's init containers in order (prepare, then
+    cordon - kubectl cordon, which adds the cordon only when the host is not
+    cordoned already) and fails the job, writing each step to the fake API
+    the way the controller and the kubelet do. It also builds the cluster."""
+
+    def __init__(self, test, node_name, plan_name):
+        self.node_name, self.plan_name = node_name, plan_name
+        self.job_name = f"apply-{plan_name}-on-{node_name}"
+        self.pod_name, self.ran_cordon = f"{self.job_name}-x1", None
+        test.cluster([node(node_name)])
+        self.kube = test.c.kube
+
+    def _pod(self, phase, prepare, cordon_state):
+        return {"apiVersion": "v1", "kind": "Pod", "metadata": {
+            "namespace": C.SUC_NS, "name": self.pod_name, "creationTimestamp": stamp(600),
+            "labels": {"upgrade.cattle.io/plan": self.plan_name, "upgrade.cattle.io/node": self.node_name,
+                       "job-name": self.job_name}},
+            "spec": {"nodeName": self.node_name,
+                     "initContainers": [{"name": "prepare"}, {"name": "cordon", "args": ["cordon", self.node_name]}],
+                     "containers": [{"name": "upgrade"}]},
+            "status": {"phase": phase, "startTime": stamp(600), "initContainerStatuses": [
+                {"name": "prepare", "ready": False, "restartCount": 0, "state": prepare},
+                {"name": "cordon", "ready": False, "restartCount": 0, "state": cordon_state}]}}
+
+    def _prepared(self):
+        return {"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": stamp(595),
+                               "finishedAt": stamp(self.ran_cordon + 1)}}
+
+    def start(self):
+        self.kube.add(job(self.job_name, self.plan_name, self.node_name, active=1))
+        self.kube.add(self._pod("Pending", {"running": {"startedAt": stamp(595)}},
+                                {"waiting": {"reason": "PodInitializing"}}))
+
+    def cordon_step(self, ago, taint_ago=None):
+        self.ran_cordon = ago
+        self.kube.add(self._pod("Pending", self._prepared(), {"running": {"startedAt": stamp(ago)}}))
+        host = self.kube.object(f"/api/v1/nodes/{self.node_name}")
+        if not (host.get("spec") or {}).get("unschedulable"):
+            self.kube.add({**host, "spec": cordon(ago - 1 if taint_ago is None else taint_ago)})
+
+    def fail(self, ago):
+        """The cordon step done, the upgrade container failed, and the job with it."""
+        cordoned = {"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": stamp(self.ran_cordon),
+                                   "finishedAt": stamp(self.ran_cordon - 1)}}
+        self.kube.add(self._pod("Failed", self._prepared(), cordoned))
+        failed = job(self.job_name, self.plan_name, self.node_name, failed=1,
+                     conditions=[{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded",
+                                  "lastTransitionTime": stamp(ago)}])
+        failed["status"].pop("completionTime", None)  # a failed Job has none
+        self.kube.add(failed)
 
 
 class UpgradeCheckWiringTests(unittest.TestCase):
@@ -770,7 +865,7 @@ class UpgradeCheckWiringTests(unittest.TestCase):
                          [(p["title"], p["status"]) for p in report["pairs"]])
 
     def test_a_blocked_upgrade_needs_the_tick(self):
-        with self.assertRaisesRegex(ValueError, "tick"):
+        with self.assertRaisesRegex(ValueError, "confirm that what it breaks"):
             C.upgrade("cluster", "v1.37.1+k3s1")
         self.assertEqual([], self.c.sent, "nothing was written")
         self.assertEqual("v1.37.1+k3s1", C.upgrade("cluster", "v1.37.1+k3s1", {"accept_check": True})["to"])
@@ -794,6 +889,100 @@ class HarvesterTests(unittest.TestCase):
         C.start_harvester("v1.5.1", [{"version": "v1.5.1"}])
         method, path, body = c.sent[0]
         self.assertEqual(("POST", {"version": "v1.5.1"}), (method, body["spec"]))
+
+
+class LostHelmPodTests(unittest.TestCase):
+    """#1307: a platform upgrade's Helm Job counts a pod lost to an eviction, a drain or
+    a delete as failed until its replacement starts. Only the Job's own Failed condition
+    ends it, as #1256 did for Helm jobs."""
+    POD_LOST = {"failed": 1, "active": 0, "ready": 0, "terminating": 0, "uncountedTerminatedPods": {},
+                "conditions": [{"type": "Suspended", "status": "False", "reason": "JobResumed"}]}
+    JOB_FAILED = {"failed": 1, "conditions": [{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}]}
+
+    def setUp(self):
+        self.kube = self.enterContext(Kube())
+        self.enterContext(mock.patch.object(C, "kget", K.kget))
+        self.enterContext(mock.patch.object(C, "HELM_NS", "kube-system"))
+
+    def job(self, name, status, created=None):
+        meta = {"namespace": "kube-system", "name": name}
+        if created is not None:
+            meta["creationTimestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created))
+        self.kube.add({"apiVersion": "batch/v1", "kind": "Job", "metadata": meta, "status": status})
+        return self.kube.object(f"/apis/batch/v1/namespaces/kube-system/jobs/{name}")
+
+    # A Failed Job left from an earlier attempt, read before the controller replaces it.
+    def test_a_failed_job_from_before_the_upgrade_does_not_fail_it(self):
+        self.enterContext(mock.patch.object(C, "kubevirt_version", lambda: ("v1.1.0", "Deployed")))
+        self.job(f"helm-install-{C.CHARTS['kubevirt']}", self.JOB_FAILED, created=time.time() - 3600)
+        self.assertEqual("running", C.status(self.item("kubevirt"))[0])
+
+    def test_a_failed_job_from_before_does_not_fail_a_network_chart_upgrade(self):
+        self.network_chart()
+        self.job("helm-install-kube-vip", self.JOB_FAILED, created=time.time() - 3600)
+        self.assertEqual("running", C.status(self.item("kube-vip"))[0])
+
+    def test_a_failed_job_from_before_does_not_fail_a_longhorn_v2_upgrade(self):
+        self.enterContext(mock.patch.object(V2, "progress", lambda item: ("running", 30, "V2 going")))
+        self.job("helm-install-longhorn", self.JOB_FAILED, created=time.time() - 3600)
+        self.assertEqual("running", C.status(self.item("longhorn", v2_mode="live"))[0])
+
+    def test_a_platform_chart_that_keeps_failing_says_so(self):
+        self.enterContext(mock.patch.object(C, "kubevirt_version", lambda: ("v1.1.0", "Deployed")))
+        name = f"helm-install-{C.CHARTS['kubevirt']}"
+        job = self.job(name, {"active": 1})
+        self.kube.add({"apiVersion": "v1", "kind": "Pod", "metadata": {
+            "namespace": "kube-system", "name": f"{name}-x7k2p", "labels": {"job-name": name},
+            "ownerReferences": [{"apiVersion": "batch/v1", "kind": "Job", "name": name,
+                                 "uid": job["metadata"]["uid"], "controller": True}]},
+            "status": {"containerStatuses": [{"name": "helm", "restartCount": 4,
+                                              "lastState": {"terminated": {"exitCode": 1}}}]}})
+        status, _, message = C.status(self.item("kubevirt"))
+        self.assertEqual("running", status)
+        self.assertEqual(f"Helm keeps failing: 4 tries so far, and Kubernetes keeps trying. "
+                         f"The log of the {name} job in kube-system says why.", message)
+
+    def item(self, component, **ref):
+        return {"ref": {"component": component, "to": "v1.2.0", "started": time.time() - 600, **ref}}
+
+    def test_a_lost_pod_does_not_fail_an_operator_upgrade(self):
+        self.enterContext(mock.patch.object(C, "kubevirt_version", lambda: ("v1.1.0", "Deployed")))
+        self.job(f"helm-install-{C.CHARTS['kubevirt']}", self.POD_LOST)
+        self.assertEqual("running", C.status(self.item("kubevirt"))[0])
+
+    def test_a_failed_job_still_fails_an_operator_upgrade(self):
+        self.enterContext(mock.patch.object(C, "kubevirt_version", lambda: ("v1.1.0", "Deployed")))
+        self.job(f"helm-install-{C.CHARTS['kubevirt']}", self.JOB_FAILED)
+        status, _, message = C.status(self.item("kubevirt"))
+        self.assertEqual("failed", status)
+        self.assertIn("log of the helm-install", message)
+
+    def network_chart(self):
+        self.kube.add({"apiVersion": "helm.cattle.io/v1", "kind": "HelmChart",
+                       "metadata": {"namespace": "kube-system", "name": "kube-vip"}, "spec": {"chart": "kube-vip"}})
+
+    def test_a_lost_pod_does_not_fail_a_network_chart_upgrade(self):
+        self.network_chart()
+        self.job("helm-install-kube-vip", self.POD_LOST)
+        status, _, message = C.status(self.item("kube-vip"))
+        self.assertEqual("running", status, message)
+
+    def test_a_failed_job_still_fails_a_network_chart_upgrade(self):
+        self.network_chart()
+        self.job("helm-install-kube-vip", self.JOB_FAILED)
+        status, _, message = C.status(self.item("kube-vip"))
+        self.assertEqual("failed", status, message)
+        self.assertIn("helm-install-kube-vip", message)
+
+    def test_a_lost_pod_does_not_fail_a_longhorn_v2_upgrade(self):
+        self.enterContext(mock.patch.object(V2, "progress", lambda item: ("running", 30, "V2 going")))
+        self.job("helm-install-longhorn", self.POD_LOST)
+        self.assertEqual(("running", 30, "V2 going"), C.status(self.item("longhorn", v2_mode="live")))
+
+    def test_a_failed_job_still_fails_a_longhorn_v2_upgrade(self):
+        self.enterContext(mock.patch.object(V2, "progress", lambda item: ("running", 30, "V2 going")))
+        self.job("helm-install-longhorn", self.JOB_FAILED)
+        self.assertEqual("failed", C.status(self.item("longhorn", v2_mode="live"))[0])
 
 
 if __name__ == "__main__":

@@ -97,6 +97,9 @@ HOST_CORDON_KINDS = JOB_KINDS.HOST_CORDON_KINDS
 # Of those, the ones that work across hosts in turn: every host counts as theirs.
 EVERY_HOST = ("os-rollout", "cluster-shutdown", "longhorn-v2-cleanup")
 UNSCHEDULABLE_TAINT = "node.kubernetes.io/unschedulable"
+# A cordon taint's time comes from the control plane's clock, an upgrade pod's
+# cordon step start from its host's kubelet: allow this much between the two.
+CORDON_CLOCK_SKEW = 5
 WRITE_ATTEMPTS = 4
 
 
@@ -385,7 +388,7 @@ def report(force=False):
         external = _operator_chart_owner(chart) if chart else ""
         managed = bool(chart and not external)
         state = ({"how": "harvester", "note": harvester_note} if p.get("harvester") else
-                 {"how": "manual", "note": f"Managed by {external}; upgrade it through that manager."} if external else
+                 {"how": "manual", "note": f"Managed by {external}. Upgrade it through that manager."} if external else
                  {"how": "helmchart", "note": ""} if managed else OPERATOR_MANIFESTS.state(component, kget, p))
         rows.append(_row(component, label, installed, component, state["how"], state["note"],
                          {"phase": phase, "can_manage": state.get("can_manage", False)}))
@@ -413,7 +416,7 @@ def _component(component):
     if found["how"] == "harvester":
         raise ValueError(f"{found['name']} comes with Harvester and is upgraded with it")
     if found["how"] not in ("helmchart", "suc", "manifests"):
-        raise ValueError(f"{found['name']} was installed outside Homestead; upgrade it the way it was installed")
+        raise ValueError(f"{found['name']} was installed outside Homestead. Upgrade it the way it was installed.")
     if not found["next"]:
         raise ValueError(f"{found['name']} {found['installed']} is the newest there is")
     return found
@@ -424,13 +427,13 @@ def upgrade(component, target, options=None):
     skipping a minor is what these projects warn against."""
     found = _component(component)
     if target != found["next"]:
-        raise ValueError(f"{found['name']} goes from {found['installed']} to {found['next']} next; "
+        raise ValueError(f"{found['name']} goes from {found['installed']} to {found['next']} next, so "
                          f"{target} would skip a step")
     # Outside what the project supports, or a known break: the review shows
     # why, and goes ahead only with its tick (the table can be out of date).
     if (found.get("check") or {}).get("verdict") == "blocked" and (options or {}).get("accept_check") is not True:
         first = next(f for f in found["check"]["findings"] if f["level"] == "block")
-        raise ValueError(f"{first['title']}. Review the upgrade and tick that you have read what it breaks")
+        raise ValueError(f"{first['title']}. Review the upgrade and confirm that what it breaks has been read")
     held = []
     if component == "cluster":
         held = cordoned()
@@ -446,7 +449,7 @@ def upgrade(component, target, options=None):
         if mode == "offline" and parse(found["installed"])[:3] >= (1, 13, 0):
             V2._set(V2.AUTO, "false")
         helm_upgrade({"namespace": "longhorn-system", "name": CHARTS["longhorn"], "version": target.lstrip("v")})
-        detail = f"Upgrading Longhorn managers to {target}; V2 instance managers use the {mode} upgrade method"
+        detail = f"Upgrading the Longhorn managers to {target}. The V2 instance managers use the {mode} upgrade method."
     elif component == "macvtap":
         import homestead_macvtap as MACVTAP
         detail = MACVTAP.upgrade(target)
@@ -476,7 +479,7 @@ def _start_operator(component, target):
     def still_ours(found):
         owner = _operator_chart_owner(found)
         if owner:
-            raise ValueError(f"{component} is managed by {owner}; upgrade it through that manager")
+            raise ValueError(f"{component} is managed by {owner}. Upgrade it through that manager.")
     still_ours(chart)
     base = addons.KUBEVIRT if component == "kubevirt" else addons.CDI
     manifest = addons.fetch(f"{base}/download/{target}/{'kubevirt' if component == 'kubevirt' else 'cdi'}-operator.yaml")[0]
@@ -486,7 +489,7 @@ def _start_operator(component, target):
     KUBE.put_past_status(f"/apis/helm.cattle.io/v1/namespaces/{HELM_NS}/helmcharts/{CHARTS[component]}", chart, kget, ksend,
                          still_ours)
     label = "KubeVirt" if component == "kubevirt" else "CDI"
-    return f"{label} is moving to {target}; running VMs carry on while its operator rolls the update out"
+    return f"{label} is moving to {target}. Running VMs continue while its operator rolls out the update."
 
 
 def _plans_ready():
@@ -500,11 +503,11 @@ def _plans_ready():
 def _start_cluster(target):
     if not _plans_ready():
         _install_controller()
-        return (f"Installing Rancher's system-upgrade-controller first; then the servers move to {target} "
-                "one at a time, and the agents after them")
+        return (f"Installing Rancher's system-upgrade-controller first. Then the servers move to {target} "
+                "one at a time, and the agents after them.")
     if not _helmchart(SUC_CHART):
-        raise ValueError("system-upgrade-controller is managed outside Homestead; use its owner to upgrade "
-                         "k3s or RKE2 instead of creating competing Plans")
+        raise ValueError("system-upgrade-controller is managed outside Homestead. Use what manages it to upgrade "
+                         "k3s or RKE2, so that the upgrade Plans do not compete.")
     _write_plans(target)
     return f"The servers move to {target} one at a time, then the agents"
 
@@ -546,7 +549,7 @@ def plan_bodies(distribution, target):
 
 def _write_plans(target):
     if not _helmchart(SUC_CHART):
-        raise ValueError("system-upgrade-controller is no longer managed by Homestead; no upgrade Plans were changed")
+        raise ValueError("Homestead no longer manages system-upgrade-controller. No upgrade Plans were changed.")
     distribution = (platform(False) or {}).get("distribution", "")
     bodies = plan_bodies(distribution, target)
     current_plans = {body["metadata"]["name"]: _get(f"{PLANS}/{body['metadata']['name']}") for body in bodies}
@@ -647,9 +650,10 @@ def _when(stamp):
 
 
 def _upgrade_runs():
-    """node -> [(started, ended or None, still running, cordon step done)] for
-    each upgrade job and pod of our Plans there (the last is always False for
-    a job). Read strictly - an unread list proves nothing."""
+    """node -> [(started, ended or None, still running, cordon step done,
+    when the cordon step started)] for each upgrade job and pod of our Plans
+    there (for a job the last two are always False and None: only its pod
+    shows its steps). Read strictly - an unread list proves nothing."""
     out = {}
     for job in _strict_items(f"/apis/batch/v1/namespaces/{SUC_NS}/jobs"):
         labels = (job.get("metadata") or {}).get("labels") or {}
@@ -661,7 +665,7 @@ def _upgrade_runs():
         ended = bool(status.get("succeeded") or ends)
         end = _when(status.get("completionTime")) or (_when(ends[0].get("lastTransitionTime")) if ends else None)
         out.setdefault(name, []).append((_when(status.get("startTime")), end if ended else None,
-                                         bool(status.get("active")) or not ended, False))
+                                         bool(status.get("active")) or not ended, False, None))
     for pod in _strict_items(f"/api/v1/namespaces/{SUC_NS}/pods"):
         labels = (pod.get("metadata") or {}).get("labels") or {}
         name = (pod.get("spec") or {}).get("nodeName") or labels.get("upgrade.cattle.io/node")
@@ -669,8 +673,29 @@ def _upgrade_runs():
             continue
         status = pod.get("status") or {}
         running = status.get("phase") not in ("Succeeded", "Failed")
-        out.setdefault(name, []).append((_when(status.get("startTime")), None, running, _cordon_step(status)))
+        out.setdefault(name, []).append((_when(status.get("startTime")), None, running, _cordon_step(status),
+                                         _cordon_started(status)))
     return out
+
+
+def _cordon_started(status):
+    """When an upgrade pod's own cordon step started (epoch seconds, from the
+    kubelet's container status - no log read); infinity while it waits its
+    turn (the agent Plan's prepare step runs first, for minutes at times);
+    None when the pod does not say, or has succeeded (its job's end undid
+    that cordon, as in _cordon_step). A restarted step counts from its first start."""
+    if status.get("phase") == "Succeeded":
+        return None
+    for container in status.get("initContainerStatuses") or []:
+        if container.get("name") != "cordon":
+            continue
+        states = (container.get("state") or {}, container.get("lastState") or {})
+        started = [_when((state.get("running") or state.get("terminated") or {}).get("startedAt")) for state in states]
+        started = [when for when in started if when is not None]
+        if started:
+            return min(started)
+        return float("inf") if "waiting" in states[0] else None
+    return None
 
 
 def _cordon_step(status):
@@ -702,13 +727,22 @@ def _cordoned_by_upgrade(node, rows):
     registered cordoned) - or no unschedulable taint at all yet, in the
     moment before the controller adds it - is ours only when an upgrade pod
     of ours on the host, not succeeded, shows its own cordon step done. A
-    cordon from before, or with neither to go by, is someone else's."""
+    cordon from before, or with neither to go by, is someone else's.
+    Where an upgrade pod there shows when its cordon step started, the
+    window is not enough: the job runs for minutes before that step (the
+    prepare step first), and a cordon made by hand then would be taken for
+    the job's own - so the time must also fall at or after that start
+    (less CORDON_CLOCK_SKEW). A pod whose cordon step has not started yet
+    cordoned nothing."""
     added = next((_when(t.get("timeAdded")) for t in (node.get("spec") or {}).get("taints") or []
                   if t.get("key") == UNSCHEDULABLE_TAINT), None)
     if added is None:
-        return any(step for _start, _end, _running, step in rows)
+        return any(step for _start, _end, _running, step, _at in rows)
+    steps = [at for *_row, at in rows if at is not None]
+    if steps and not any(added >= at - CORDON_CLOCK_SKEW for at in steps):
+        return False
     return any(start is not None and start <= added and (running or (end is not None and added <= end))
-               for start, end, running, _step in rows)
+               for start, end, running, _step, _at in rows)
 
 
 def _newest_upgrade_pod():
@@ -984,6 +1018,39 @@ def _elapsed(item):
         return 0
 
 
+# A clock gap between Homestead and the API server, when telling an earlier attempt's
+# Job from this upgrade's.
+JOB_CLOCK_SKEW = 10
+
+
+def _upgrade_job(item, job):
+    """Whether this Job is this upgrade's: made at or after the upgrade started. A
+    Failed Job from an earlier attempt stays until the controller replaces it, and
+    must not fail this one in the seconds before (#1307). With no time to compare,
+    a Job read after 120 s counts, as before."""
+    try:
+        made = calendar.timegm(time.strptime((job.get("metadata") or {}).get("creationTimestamp"), "%Y-%m-%dT%H:%M:%SZ"))
+        started = float(item["ref"]["started"])
+    except (KeyError, TypeError, ValueError):
+        return _elapsed(item) > 120
+    return made >= started - JOB_CLOCK_SKEW
+
+
+def _helm_failed(item, job):
+    """This upgrade's Helm Job has ended failed. Not its failed count: a lost pod is
+    counted there until its replacement starts (#1256, #1307)."""
+    return HELM.job_failed(job) and _upgrade_job(item, job)
+
+
+def _helm_waiting(item, job, job_name, words):
+    """The words while it runs: the Helm job's own when its chart keeps failing."""
+    if (job.get("status") or {}).get("active") and _upgrade_job(item, job):
+        tries = HELM.restarts(HELM_NS, job_name, job, read=kget)
+        if tries >= HELM.FAILING_RESTARTS:
+            return HELM.failing_words(tries, job_name, HELM_NS)
+    return words
+
+
 def _network_upgrade_status(item):
     ref = item["ref"]
     component, target = ref["component"], ref.get("to", "")
@@ -1006,7 +1073,7 @@ def _network_upgrade_status(item):
         if release and release_chart.get("name") != (chart.get("spec") or {}).get("chart"):
             raise ValueError("release chart mismatch")
     except Exception:
-        return "running", 20, f"Cannot verify {name}'s deployed Helm release; inspect the release and API access"
+        return "running", 20, f"Homestead cannot confirm {name}'s deployed Helm release. Check the release and API access."
     metadata = ((release or {}).get("chart") or {}).get("metadata") or {}
     now = metadata.get("version") or "unknown"
     state = ((release or {}).get("info") or {}).get("status", "")
@@ -1015,10 +1082,11 @@ def _network_upgrade_status(item):
         job = _get(f"/apis/batch/v1/namespaces/{HELM_NS}/jobs/{job_name}") or {}
         job_status = job.get("status") or {}
         if now.lstrip("v") == target.lstrip("v") and state == "failed" and not job_status.get("active"):
-            return "failed", 50, f"Helm could not deploy {name} chart {target}; inspect its Helm release and install job"
-        if job_status.get("failed") and not job_status.get("active") and _elapsed(item) > 120:
-            return "failed", 50, f"Helm could not apply {name} chart {target}; inspect {job_name} in {HELM_NS}"
-        return "running", 50 if job_status.get("active") else 20, f"{name} chart {now} → {target}; waiting for Helm deployment"
+            return "failed", 50, f"Helm could not deploy {name} chart {target}. Check its Helm release and install job."
+        if _helm_failed(item, job):
+            return "failed", 50, f"Helm could not apply {name} chart {target}. Check {job_name} in {HELM_NS}."
+        return "running", 50 if job_status.get("active") else 20, _helm_waiting(
+            item, job, job_name, f"{name} chart {now} → {target}. Waiting for Helm to deploy it.")
     paths = next(paths for key, _, paths in NETWORK_PARTS if key == component)
     agents = []
     try:
@@ -1035,7 +1103,7 @@ def _network_upgrade_status(item):
         if component == "multus":
             kget("/apis/k8s.cni.cncf.io/v1/network-attachment-definitions")
     except Exception:
-        return "running", 70, f"{name} chart {target} deployed; waiting to verify network agents and APIs"
+        return "running", 70, f"{name} chart {target} deployed. Waiting to check the network agents and APIs."
     desired = sum((ds.get("status") or {}).get("desiredNumberScheduled", 0) for ds in agents)
     available = sum((ds.get("status") or {}).get("numberAvailable", 0) for ds in agents)
     ready = bool(agents) and desired > 0 and all(
@@ -1047,8 +1115,8 @@ def _network_upgrade_status(item):
     app = metadata.get("appVersion") or ""
     version = f"{name} chart {target}" + (f" ({app})" if app else "")
     if ready:
-        return "succeeded", 100, f"{version} deployed; available on all {desired} scheduled nodes"
-    return "running", 75, f"{version} deployed; agents available on {available}/{desired} scheduled nodes; rollout pending"
+        return "succeeded", 100, f"{version} deployed. It is available on all {desired} hosts."
+    return "running", 75, f"{version} deployed. Agents are available on {available} of {desired} hosts. The rollout is pending."
 
 
 def status(item):
@@ -1061,7 +1129,7 @@ def status(item):
         if ref.get("phase") == "controller":
             if not _plans_ready():
                 if _elapsed(item) > CONTROLLER_WAIT:
-                    return "failed", 5, "the system-upgrade-controller did not start; its Helm job in kube-system says why"
+                    return "failed", 5, "The system-upgrade-controller did not start. Its Helm job in kube-system says why."
                 return "running", 3, "Installing the system-upgrade-controller"
             try:
                 _write_plans(target)
@@ -1089,7 +1157,7 @@ def status(item):
             finishing = _upgrade_jobs_running()
             since = time.time() - ref.setdefault("versions_at", time.time())
             if finishing and since < JOB_FINISH_WAIT:
-                return "running", 98, f"Every node runs {target}; waiting for the upgrade job on {', '.join(finishing[:3])} to finish"
+                return "running", 98, f"Every host runs {target}. Waiting for the upgrade job on {', '.join(finishing[:3])} to finish."
             return _end(item, ("succeeded", 100, f"Every node runs {target}"))
         failed = _failed_upgrade_job()
         if failed:
@@ -1097,18 +1165,18 @@ def status(item):
         waiting = sorted(name for name, v in versions.items() if v != target)
         if stalled:
             return _end(item, ("failed", 5 + int(90 * done / max(1, len(versions))),
-                               f"No further node reached {target} in {NODE_WAIT // 60} minutes; "
+                               f"No further host reached {target} in {NODE_WAIT // 60} minutes. "
                                f"{', '.join(waiting[:3])} did not, {_mid_upgrade()}. "
                                f"kubectl -n {SUC_NS} get jobs,pods shows where it stopped"))
         return ("running", 5 + int(90 * done / max(1, len(versions))),
-                f"{done} of {len(versions)} nodes on {target}; next {', '.join(waiting[:3])}")
+                f"{done} of {len(versions)} hosts on {target}. Next: {', '.join(waiting[:3])}")
     if component in CHART_INDEX:
         return _network_upgrade_status(item)
     if component == "longhorn":
         if ref.get("v2_mode"):
             job = _get(f"/apis/batch/v1/namespaces/{HELM_NS}/jobs/helm-install-longhorn") or {}
-            if (job.get("status") or {}).get("failed") and not (job.get("status") or {}).get("active") and _elapsed(item) > 120:
-                return "failed", 20, "Helm could not apply Longhorn; inspect its install job in kube-system"
+            if _helm_failed(item, job):
+                return "failed", 20, "Helm could not apply Longhorn. Check its install job in kube-system."
             import homestead_lhv2_upgrade as V2
             return V2.progress(item)
         now = longhorn_version()
@@ -1121,22 +1189,23 @@ def status(item):
     elif component == "cdi":
         now, phase = cdi_version()
     else:
-        return "failed", 100, "Unknown platform component; inspect this upgrade before retrying"
+        return "failed", 100, "Unknown platform component. Check this upgrade before trying again."
     if ref.get("how") == "manifests":
         if now == target and phase == "Deployed":
             return "succeeded", 100, f"{ref.get('name', component)} runs {target}"
         if phase in ("Failed", "Error"):
-            return "failed", 50, f"{ref.get('name', component)} reports {phase}; inspect its operator before retrying"
+            return "failed", 50, f"{ref.get('name', component)} reports {phase}. Check its operator before trying again."
         if _elapsed(item) > 30 * 60:
-            return "failed", 50, f"Timed out waiting for {ref.get('name', component)} {target}; its operator may still be updating"
+            return "failed", 50, f"Timed out waiting for {ref.get('name', component)} {target}. Its operator may still be updating."
         return "running", 50, f"{ref.get('name', component)} {now or '…'} → {target}; {phase or 'waiting for operator status'}"
     if now == target:
         return "succeeded", 100, f"{ref.get('name', component)} runs {target}"
     job = _get(f"/apis/batch/v1/namespaces/{HELM_NS}/jobs/helm-install-{CHARTS.get(component, component)}") or {}
     job_status = job.get("status") or {}
-    if job_status.get("failed") and not job_status.get("active") and _elapsed(item) > 120:
-        return "failed", 50, f"Helm could not apply it; the helm-install-{CHARTS.get(component)} job's log in kube-system says why"
-    return "running", 50 if job_status.get("active") else 20, f"{ref.get('name', component)} {now or '…'} → {target}"
+    if _helm_failed(item, job):
+        return "failed", 50, f"Helm could not apply it. The log of the helm-install-{CHARTS.get(component)} job in kube-system says why."
+    return "running", 50 if job_status.get("active") else 20, _helm_waiting(
+        item, job, f"helm-install-{CHARTS.get(component, component)}", f"{ref.get('name', component)} {now or '…'} → {target}")
 
 
 def cancel_plan(item):
@@ -1147,12 +1216,12 @@ def cancel_plan(item):
     if item["ref"].get("component") == "cluster":
         return {"mode": "stop", "undo": ["The upgrade Plans are removed, so no further node is upgraded",
                                          "Hosts this upgrade cordoned are uncordoned once they are Ready"],
-                "keeps": ["Nodes already upgraded stay on the new version; a node part-way through finishes",
-                          "A host still restarting, or that another job is working on, stays cordoned; "
-                          "the job says which"],
+                "keeps": ["Hosts already upgraded stay on the new version, and a host part-way through finishes",
+                          "A host still restarting, or that another job is working on, stays cordoned. "
+                          "The job says which."],
                 "severity": "low", "needs": "admin"}
-    return {"mode": "forget", "keeps": ["The new version is already being rolled out by its operator or Helm; "
-                                        "it carries on and only stops showing here"]}
+    return {"mode": "forget", "keeps": ["The new version is already being rolled out by its operator or Helm. "
+                                        "It continues and only stops showing here."]}
 
 
 def _remove_saved_plans(item, plans):
@@ -1178,7 +1247,7 @@ def cancel_run(item, _options):
                 item["ref"]["v2_pause_sent"] = True
                 OPS.keep_cancel_ref(item)
                 V2._set(V2.AUTO, "false")
-        return "Paused before the next V2 host; the manager and current host upgrade can still finish"
+        return "Paused before the next V2 host. The manager and the current host's upgrade can still finish."
     if item["ref"].get("component") == "cluster":
         # Before anything goes: run again, a Plan made since is a later upgrade's.
         plans = [f"{PLANS}/{name}" for name in PLAN_NAMES]
@@ -1202,7 +1271,7 @@ def start_harvester(version, offered):
     Upgrade button makes. Harvester checks it before it begins."""
     names = {row["version"] for row in offered}
     if version not in names:
-        raise ValueError(f"Harvester does not offer {version}; it offers {', '.join(sorted(names)) or 'nothing now'}")
+        raise ValueError(f"Harvester does not offer {version}. It offers {', '.join(sorted(names)) or 'nothing now'}.")
     body = {"apiVersion": "harvesterhci.io/v1beta1", "kind": "Upgrade",
             "metadata": {"generateName": "hvst-upgrade-", "namespace": "harvester-system"},
             "spec": {"version": version}}
@@ -1250,7 +1319,7 @@ def _manage_operator_route(request):
         raise ValueError("Review and confirm enabling Homestead operator upgrades")
     p = platform(True) or {}
     if _helmchart(CHARTS[component]):
-        raise ValueError("This operator already has a HelmChart; manage its existing release")
+        raise ValueError("This operator already has a HelmChart. Manage its existing release.")
     version, _ = kubevirt_version() if component == "kubevirt" else cdi_version()
     OPERATOR_MANIFESTS.enable(component, version, kget, ksend, p, addons)
     homestead_routes.forget("components")

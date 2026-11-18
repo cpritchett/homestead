@@ -351,7 +351,7 @@ const UI = (() => {
   };
   /* A failed load: what went wrong and Try again, never an empty list. In a
      dialog it brings its footer, so Close still works (#507). */
-  const error = (err, { retry = "", title = "Couldn't load this", dialog = false } = {}) => {
+  const error = (err, { retry = "", title = "This could not be loaded", dialog = false } = {}) => {
     const again = retry ? button("Try again", retry, { icon: "refresh", kind: dialog ? "pri" : "" }) : "";
     const box = callout("bad", title, `<p>${text(err?.message || err || "Something went wrong.")}</p>`);
     if (dialog) return box + actions(cancel("Close") + again);
@@ -432,13 +432,13 @@ const UI = (() => {
     const text = String(raw ?? "").trim();
     if (!text) return { value: "", mib: null, said: "" };
     const match = text.match(/^(\d+(?:\.\d+)?)\s*([a-zA-Z]*)$/);
-    if (!match) return { error: "Write a number, like 390 or 1.5" };
+    if (!match) return { error: "Enter a number, such as 390 or 1.5" };
     const number = Number(match[1]), suffix = match[2];
-    if (suffix === "m") return { error: "A small m means thousandths of a byte in Kubernetes; for megabytes choose MiB" };
+    if (suffix === "m") return { error: "A lowercase m means thousandths of a byte in Kubernetes. For megabytes, choose MiB." };
     const found = suffix ? Object.keys(MEMORY_UNITS).find(key => MEMORY_UNITS[key].includes(suffix.toLowerCase())) : unit;
-    if (!found) return { error: `${suffix} is not a memory unit; choose MiB or GiB` };
+    if (!found) return { error: `${suffix} is not a memory unit. Choose MiB or GiB.` };
     const mib = number * MIB[found];
-    if (mib <= 0) return { error: "Give more than zero" };
+    if (mib <= 0) return { error: "Enter more than zero" };
     const whole = Number.isInteger(mib / 1024) && mib >= 1024;
     const value = whole ? `${mib / 1024}Gi` : `${Math.max(1, Math.round(mib))}Mi`;
     const said = whole ? `= ${mib / 1024} GiB` : mib >= 1024 ? `= ${+(mib / 1024).toFixed(2)} GiB (${Math.round(mib)} MiB)` : `= ${Math.round(mib)} MiB`;
@@ -448,11 +448,11 @@ const UI = (() => {
     const text = String(raw ?? "").trim();
     if (!text) return { value: "", millicores: null, said: "" };
     const match = text.match(/^(\d+(?:\.\d+)?)\s*(%|m|cores?|cpus?)?$/i);
-    if (!match) return { error: "Write a number: a percentage of one core, or cores" };
+    if (!match) return { error: "Enter a number, as a percentage of one core or as cores" };
     const number = Number(match[1]), suffix = (match[2] || "").toLowerCase();
     const how = suffix === "%" ? "%" : suffix === "m" ? "m" : suffix ? "cores" : unit;
     const millicores = Math.round(how === "%" ? number * 10 : how === "m" ? number : number * 1000);
-    if (millicores < 1) return { error: "Give at least 1m (0.1% of a core)" };
+    if (millicores < 1) return { error: "Enter at least 1m (0.1% of a core)" };
     const share = millicores >= 1000 ? `${+(millicores / 1000).toFixed(2)} core${millicores === 1000 ? "" : "s"}` : `${+(millicores / 10).toFixed(1)}% of one core`;
     return { value: `${millicores}m`, millicores, said: `= ${share} (${millicores}m)` };
   };
@@ -494,7 +494,7 @@ const UI = (() => {
     let warn = parsed.error || "";
     if (!warn && kind === "memory" && box.dataset.reserved && parsed.mib) {
       const floor = parseMemory(document.getElementById(box.dataset.reserved)?.value || "", "Mi").mib;
-      if (floor && parsed.mib < floor) warn = "Below Memory reserved: Kubernetes refuses a maximum under the reservation";
+      if (floor && parsed.mib < floor) warn = "Below Memory reserved. Kubernetes refuses a maximum lower than the reservation.";
     }
     box.classList.toggle("bad", !!warn);
     if (hidden) {
@@ -514,7 +514,10 @@ const UI = (() => {
        render(review, input), failed(error, input)  show the outcome
        blocked(review) true when the review allows nothing to be sent
        ack, button     ids of the tickbox, there only when something must be
-                       accepted, and of the button that sends
+                       accepted, and of the button that sends. A tickbox that is
+                       missing counts as not ticked (#1317)
+       ackWhen(review) false when this review has no tickbox to accept (default
+                       true), so the missing one is not read as unticked
        check(review)   any further condition, such as a typed name
        apply(review)   sends it; after() runs once that settles
        conflict(error, review)  given a 409 from apply() (the server says
@@ -531,7 +534,7 @@ const UI = (() => {
      Unlike the components above it returns no HTML: render() writes the
      dialog. */
   const reviewFlow = ({ preview, loading = () => {}, live = () => true, render, failed = () => {},
-    blocked = () => false, ack = "", button = "", check = () => true, apply, after = () => {}, conflict = null }) => {
+    blocked = () => false, ack = "", ackWhen = () => true, button = "", check = () => true, apply, after = () => {}, conflict = null }) => {
     let sequence = 0, current = null, busy = false;
     const byId = id => (id && document.getElementById(id)) || null;
     const flow = {
@@ -555,7 +558,7 @@ const UI = (() => {
       },
       ready() {
         const box = byId(ack), go = byId(button);
-        const ok = !!(current && !busy && !blocked(current) && (!box || box.checked) && check(current));
+        const ok = !!(current && !busy && !blocked(current) && (!ack || !ackWhen(current) || !!(box && box.checked)) && check(current));
         if (go) go.disabled = !ok;
         return ok;
       },
@@ -598,33 +601,57 @@ const UI = (() => {
      is longer: its signal aborts with a TimeoutError, the dialog shows the
      failure as it shows any other, and the poll carries on.
      pollCancelled(signal) says the read was cancelled on purpose (the dialog
-     closed, another pod picked): its answer or error is not shown. */
-  const polls = new Set();
-  function poll(read, ms, { later = false, dialog = true, readOnShow = true } = {}) {
+     closed, another pod picked): its answer or error is not shown.
+     `page: true` is a page's poll (a list that follows a job, say): closing
+     a dialog leaves it, and leaving the page stops it and cancels its read
+     (stopPagePolls, from go()). The poll hands api() its own signal, so the
+     page's own read cancel (abortPageReads) never reaches it; without this a
+     page poll would go on reading the page left behind. Its read is also
+     given the page's own signal (pageReadSignal), so a change of section that
+     does not go through go() (Network's tabs abandon the page's reads by
+     NAV_TOKEN) cancels its read at once too, and the poll then ends. A page
+     redrawn without leaving it (the refresh loop) is not left: the page's
+     owner keeps one handle and stops it before starting another, or each
+     redraw adds a poll.
+     `background: true` reads on in a hidden tab, every `ms` as when shown, and
+     reads nothing extra when the tab comes back: for a dialog that follows a
+     long operation that can go wrong (a cluster shutdown, an OS update run),
+     so its state is current the moment someone looks.
+     `first` settles once the first read has ended (answered, failed or
+     cancelled) or the poll has stopped before it: an opener that waited for
+     its first read before a poll (a busy flag held until then) still can. */
+  const polls = new Set(), pagePolls = new Set();
+  const navToken = () => typeof window !== "undefined" ? window.NAV_TOKEN : undefined;
+  function poll(read, ms, { later = false, dialog = true, readOnShow = true, page = false, background = false } = {}) {
     const doc = typeof document !== "undefined" ? document : null;
-    const hidden = () => doc?.visibilityState === "hidden" || doc?.hidden === true;
-    let timer = null, running = null, again = false, stopped = false;
+    const hidden = () => !background && (doc?.visibilityState === "hidden" || doc?.hidden === true);
+    const visit = navToken(), left = () => page && navToken() !== visit;
+    const pageSignal = page && typeof pageReadSignal === "function" ? pageReadSignal() : null;
+    let timer = null, running = null, again = false, stopped = false, firstDone;
+    const first = new Promise(resolve => { firstDone = resolve; });
     const wait = () => { clearTimeout(timer); timer = stopped || hidden() ? null : setTimeout(run, ms); };
     async function run(why = "tick") {
       clearTimeout(timer); timer = null;
       if (stopped) return;
+      if (left()) return handle.stop();
       if (running) { again = true; return; }
       if (hidden()) return;
       const mine = running = typeof AbortController === "function" ? new AbortController() : { signal: undefined, abort() {} };
       let result, limit = null;
+      const signal = pageSignal && mine.signal && typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function" ? AbortSignal.any([mine.signal, pageSignal]) : mine.signal;
       const given = new Promise((_, fail) => {
         // A cancelled read ends now, even one that does not listen to its signal.
-        mine.signal?.addEventListener?.("abort", () => fail(mine.signal.reason), { once: true });
+        signal?.addEventListener?.("abort", () => fail(signal.reason), { once: true });
         limit = setTimeout(() => {
           const late = timedOut(Math.max(5 * ms, 30000));
           mine.abort(late); fail(late);
         }, Math.max(5 * ms, 30000));
       });
       given.catch(() => { /* raced below */ });
-      try { result = await Promise.race([read(mine.signal, why), given]); } catch (_) { /* a failed read is the poll's own to show; the next one tries again */ }
-      finally { clearTimeout(limit); }
+      try { result = await Promise.race([read(signal, why), given]); } catch (_) { /* a failed read is the poll's own to show; the next one tries again */ }
+      finally { clearTimeout(limit); firstDone(); }
       if (running === mine) running = null;
-      if (stopped) return;
+      if (stopped || left()) return handle.stop();
       if (result === false) return handle.stop();
       if (again) { again = false; return run("show"); }
       wait();
@@ -638,22 +665,26 @@ const UI = (() => {
         stopped = true; clearTimeout(timer); timer = null;
         running?.abort(); running = null;
         doc?.removeEventListener?.("visibilitychange", shown);
-        polls.delete(handle);
+        polls.delete(handle); pagePolls.delete(handle);
+        firstDone();
       },
       // Read now, or straight after the read still running (a new pod picked).
       now() { run("now"); },
       // Cancel the read running and read again at once (another pod picked).
       restart() { if (running) { running.abort(); again = true; } else run(); },
       get stopped() { return stopped; },
+      first,
     };
-    doc?.addEventListener?.("visibilitychange", shown);
-    if (dialog) polls.add(handle);
+    if (!background) doc?.addEventListener?.("visibilitychange", shown);
+    if (page) pagePolls.add(handle);
+    else if (dialog) polls.add(handle);
     if (later) wait(); else run("start");
     return handle;
   }
   function stopPolls() { [...polls].forEach(p => p.stop()); }
+  function stopPagePolls() { [...pagePolls].forEach(p => p.stop()); }
   function timedOut(after) {
-    const message = `No answer in ${Math.round(after / 1000)} s`;
+    const message = `No response in ${Math.round(after / 1000)} s`;
     if (typeof DOMException === "function") return new DOMException(message, "TimeoutError");
     return Object.assign(new Error(message), { name: "TimeoutError" });
   }
@@ -720,7 +751,7 @@ const UI = (() => {
     const issues = (spec.issues || []).filter(([, said]) => said);
     const blocked = issues.some(([t]) => t === "bad");
     const warned = issues.some(([t]) => t === "warn");
-    const title = spec.issuesTitle || (blocked ? ({ review: "Can't go ahead", confirm: "Can't go ahead" }[shape] || "Something is wrong") : warned ? "Check first" : "");
+    const title = spec.issuesTitle || (blocked ? ({ review: "This cannot go ahead", confirm: "This cannot go ahead" }[shape] || "Something is wrong") : warned ? "Check first" : "");
     const act = spec.actions || {};
     const dismissed = act.dismiss === undefined ? DISMISS[shape] : act.dismiss;
     const dismissButton = !dismissed ? "" : typeof dismissed === "string" ? cancel(dismissed)
@@ -750,7 +781,7 @@ const UI = (() => {
     pageHeader, moduleHeader, settingsCard, settingsGrid, saveBar, collectionHeader, workspace, workspaceNav, selectWorkspace, navigateWorkspace,
     sectionForm: dialogSectionForm, sectionNavigation: dialogSectionNavigation,
     statusDot, insightList, selectSection: selectDialogSection, masterDetail: dialogMasterDetail,
-    quantity, parseMemory, parseCpu, who, reviewFlow, poll, stopPolls, pollCancelled };
+    quantity, parseMemory, parseCpu, who, reviewFlow, poll, stopPolls, stopPagePolls, pollCancelled };
 })();
 window.UI = UI;
 

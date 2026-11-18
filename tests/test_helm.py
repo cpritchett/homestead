@@ -290,8 +290,8 @@ class HelmJobTests(unittest.TestCase):
         self.assertEqual("Put back earlier settings", plan["review_title"])
         self.assertEqual("Put back earlier settings", plan["action"])
         self.assertTrue(plan["cleanup_says_action"])
-        self.assertEqual("This upgrade failed. Putting back returns the chart's version and values; "
-                         "the job stays in the list as failed", plan["lead"])
+        self.assertEqual("This upgrade failed. Restoring brings back the chart's version and values, "
+                         "and the job stays in the list as failed.", plan["lead"])
 
     def test_a_running_upgrades_cancel_keeps_its_own_words(self):
         plan = OPS.cancel_plan(self.upgraded())
@@ -303,21 +303,26 @@ class HelmJobTests(unittest.TestCase):
         first = self.upgraded()
         return first, self.route("upgrade", version="9.0.0")
 
-    def refused_while_running(self, ident):
+    def stops_following(self, ident):
+        """#1334: a put-back would undo the later change, so Cancel offers to stop
+        following instead: the job ends and nothing on the cluster is written."""
         plan = OPS.cancel_plan(ident)
-        self.assertFalse(plan["can"])
-        self.assertIn("has changed since", plan["why_not"])
+        self.assertTrue(plan["can"], plan.get("why_not"))
+        self.assertEqual("forget", plan["mode"])
+        self.assertEqual(["grafana changed since this upgrade, so nothing is put back. The later changes stay."],
+                         plan["keeps"])
         before = self.kube.object(self.CHART)
         self.kube.writes.clear()
-        with self.assertRaises(ValueError):
-            OPS.cancel(ident)
+        OPS.cancel(ident)
         self.assertEqual([], self.kube.writes)
         self.assertEqual(before, self.kube.object(self.CHART))
-        self.assertEqual("running", self.look(ident)["status"])
+        job = self.look(ident)
+        self.assertEqual("cancelled", job["status"])
+        self.assertEqual("Stopped following it. The later changes to grafana stay.", job["message"])
 
     def test_cancelling_a_running_upgrade_leaves_a_later_upgrade(self):
         first, _ = self.second_upgrade()
-        self.refused_while_running(first)
+        self.stops_following(first)
         chart = self.kube.object(self.CHART)
         self.assertEqual("9.0.0", chart["spec"]["version"])
         self.assertEqual("8.0.0", HELM.previous_spec(chart)["version"], "its settings to go back to are kept")
@@ -333,19 +338,52 @@ class HelmJobTests(unittest.TestCase):
         self.assertEqual([], self.kube.writes)
         self.assertEqual("8.0.0", self.kube.object(self.CHART)["spec"]["version"])
 
-    def test_a_change_by_hand_leaves_a_running_upgrades_cancel_refused(self):
+    def test_a_change_by_hand_leaves_a_running_upgrade_to_stop_following(self):
         ident = self.upgraded()
         self.kube("PATCH", self.CHART, {"spec": {"version": "9.0.0"}}, ctype="application/merge-patch+json")
-        self.refused_while_running(ident)
+        self.stops_following(ident)
         self.assertEqual("9.0.0", self.kube.object(self.CHART)["spec"]["version"])
 
-    def test_a_refused_cancel_still_ends_when_its_job_does(self):
-        # Cancel is refused and no other button ends it, so the Job's own end has to.
+    def test_a_leader_running_a_stop_again_writes_nothing(self):
+        ident = self.upgraded()
+        self.kube("PATCH", self.CHART, {"spec": {"version": "9.0.0"}}, ctype="application/merge-patch+json")
+        self.assertEqual("forget", OPS.cancel_plan(ident)["mode"])
+        # The server stopped while the stop ran: the job stays marked, and that mark goes stale.
+        items = OPS._read()
+        match = next(item for item in items if item["id"] == ident)
+        OPS._mark_cancelling(match, {"action": "Stop tracking it", "mode": "forget"}, {}, "")
+        match["cancel_started"] = 1
+        OPS._write(items)
+        self.kube.writes.clear()
+        OPS._resume_cancel(ident)          # the leader's round: it asks the plan again, then runs it
+        self.assertEqual([], self.kube.writes)
+        job = self.look(ident)
+        self.assertEqual("cancelled", job["status"])
+        self.assertIn("Stopped following it. The later changes to grafana stay.", job["message"])
+        self.assertNotIn("put back", job["message"])
+
+    def test_a_change_between_a_put_back_review_and_its_run_is_still_refused(self):
+        # The person asked for a put-back, not to stop following: that stays theirs to choose.
+        ident = self.upgraded()
+        self.assertEqual("rollback", OPS.cancel_plan(ident)["mode"])
+        mark = OPS._mark_cancelling
+
+        def changed_now(match, *rest):
+            self.kube("PATCH", self.CHART, {"spec": {"version": "9.0.0"}}, ctype="application/merge-patch+json")
+            return mark(match, *rest)
+        with mock.patch.object(OPS, "_mark_cancelling", changed_now), self.assertRaisesRegex(ValueError, "changed since"):
+            OPS.cancel(ident)
+        self.assertEqual("running", self.look(ident)["status"])
+        plan = OPS.cancel_plan(ident)
+        self.assertEqual((True, "forget"), (plan["can"], plan["mode"]), "and the next review offers to stop following")
+
+    def test_a_job_left_running_still_ends_when_its_job_does(self):
         ident = self.upgraded()
         self.kube("PATCH", self.CHART, {"spec": {"version": "9.0.0"}}, ctype="application/merge-patch+json")
         self.job_object({"active": 1})
         self.assertEqual("Helm is running", self.look(ident)["message"])
-        self.refused_while_running(ident)
+        plan = OPS.cancel_plan(ident)
+        self.assertEqual((True, "forget"), (plan["can"], plan["mode"]), "a way to stop following it")
         self.job_object({"failed": 1, "conditions": [{"type": "Failed", "status": "True"}]})
         self.assertEqual("failed", self.look(ident)["status"])
         self.assertIn("changed since", OPS.cancel_plan(ident)["why_not"], "and its put-back stays refused")
@@ -356,7 +394,7 @@ class HelmJobTests(unittest.TestCase):
         self.kube.discard(self.CHART)
         chart["metadata"]["uid"] = "another-uid"
         self.kube.add(chart)
-        self.refused_while_running(ident)
+        self.stops_following(ident)
 
     def test_a_status_write_does_not_stop_a_running_upgrades_cancel(self):
         # As in test_the_controllers_own_writes_do_not_take_the_offer_away: neither moves the generation.
@@ -397,7 +435,7 @@ class HelmJobTests(unittest.TestCase):
         chart = self.kube.object(self.CHART)
         chart["metadata"]["annotations"][HELM.PREVIOUS_SPEC] = "not json"
         self.kube.add(chart)
-        self.refused(ident, "No earlier settings")
+        self.refused(ident, "The earlier settings kept on grafana cannot be read")
         self.assertNotIn("Cleaned up", self.look(ident)["message"])
 
     def assert_closed_as_gone_back(self, ident):
@@ -407,7 +445,7 @@ class HelmJobTests(unittest.TestCase):
         self.assertEqual("Close it", plan["action"])
         self.assertEqual("Close it", plan["review_title"])
         self.assertTrue(plan["cleanup_says_action"], "or the button reads \"Remove what it made\"")
-        self.assertIn("are back already", plan["lead"])
+        self.assertIn("are already restored", plan["lead"])
         self.assertEqual([], plan["undo"])
         self.assertEqual([], plan["keeps"], "nothing is left going for it to name")
         self.kube.writes.clear()
@@ -502,7 +540,7 @@ class HelmJobTests(unittest.TestCase):
         ident = self.no_change_upgrade()
         job = self.look(ident)
         self.assertEqual("succeeded", job["status"], "nothing went wrong")
-        self.assertEqual("This upgrade changed none of grafana's settings, so nothing ran; if its last upgrade failed, it still has", job["message"])
+        self.assertEqual("This upgrade changed none of grafana's settings, so nothing ran. If its last upgrade failed, it still has", job["message"])
 
     def test_empty_values_from_an_unchanged_dialog_are_no_change_on_a_chart_with_none(self):
         # The dialog sends values "" for a chart with no valuesContent.
@@ -585,7 +623,7 @@ class HelmJobTests(unittest.TestCase):
         chart = self.kube.object(self.CHART)
         chart["metadata"]["annotations"][HELM.PREVIOUS_SPEC] = "[1]"
         self.kube.add(chart)
-        self.refused(ident, "No earlier settings")
+        self.refused(ident, "cannot be read")
         self.assertEqual("8.0.0", self.kube.object(self.CHART)["spec"]["version"])
 
     # A lost pod is not the end of the Job: the controller goes on.
@@ -616,7 +654,103 @@ class HelmJobTests(unittest.TestCase):
         job = self.look(ident)
         self.assertEqual("failed", job["status"])
         self.assertTrue(job["cleanable"])
-        self.assertEqual("Helm failed; the helm-install-grafana job's log in kube-system says why", job["message"])
+        self.assertEqual("Helm failed. The log of the helm-install-grafana job in kube-system says why.", job["message"])
+
+    # #1307: the controller's Jobs restart a failing container in its own pod
+    # (restartPolicy OnFailure), so the Job reads active for days; only the pod counts.
+    # Kubernetes counts a restart when the new container starts: while it waits in
+    # back-off, or has just ended, the failure it ended with is not in restartCount yet.
+    STATES = {"waiting": {"waiting": {"reason": "CrashLoopBackOff"}},
+              "running": {"running": {"startedAt": "2026-11-10T10:00:00Z"}},
+              "terminated": {"terminated": {"exitCode": 1, "reason": "Error"}}}
+
+    def pod(self, restarts, owner=None, exit_code=1, state="waiting"):
+        job = self.kube.object(self.JOB_PATH)
+        self.kube.add({"apiVersion": "v1", "kind": "Pod", "metadata": {
+            "namespace": "kube-system", "name": "helm-install-grafana-x7k2p",
+            "labels": {"job-name": "helm-install-grafana", "batch.kubernetes.io/job-name": "helm-install-grafana"},
+            "ownerReferences": [{"apiVersion": "batch/v1", "kind": "Job", "name": "helm-install-grafana",
+                                 "uid": owner or job["metadata"]["uid"], "controller": True}]},
+            "status": {"phase": "Running", "containerStatuses": [{
+                "name": "helm", "restartCount": restarts, "ready": False,
+                "state": self.STATES[state],
+                "lastState": {"terminated": {"exitCode": exit_code, "reason": "Error"}}}]}})
+
+    JOB_PATH = "/apis/batch/v1/namespaces/kube-system/jobs/helm-install-grafana"
+
+    def test_a_chart_that_keeps_failing_says_so_while_it_runs(self):
+        ident = self.upgraded()
+        self.job_object({"active": 1})
+        self.pod(3)                              # the 4th failure, waiting in back-off
+        job = self.look(ident)
+        self.assertEqual("running", job["status"], "Kubernetes is still trying it")
+        self.assertEqual("Helm keeps failing: 4 tries so far, and Kubernetes keeps trying. "
+                         "The log of the helm-install-grafana job in kube-system says why.", job["message"])
+        self.assertFalse(job["cleanable"], "nothing to put back while it is still trying")
+
+    def test_a_chart_that_failed_five_times_ends_failed_and_offers_the_put_back(self):
+        # Andreas, 10 Nov: after 5 failed tries the job ends as failed; the Job itself keeps trying.
+        ident = self.upgraded()
+        self.job_object({"active": 1})
+        self.pod(4)                              # the 5th failure, waiting in back-off
+        self.kube.writes.clear()
+        job = self.look(ident)
+        self.assertEqual("failed", job["status"])
+        self.assertEqual("Helm failed 5 times, so Homestead stopped waiting for it. Kubernetes keeps trying it. "
+                         "The log of the helm-install-grafana job in kube-system says why.", job["message"])
+        self.assertTrue(job["cleanable"], "its earlier settings can be put back")
+        self.assertEqual("rollback", OPS.cancel_plan(ident)["mode"])
+        self.assertEqual([], self.kube.writes, "the Job is left alone")
+        self.assertIsNotNone(self.kube.object(self.JOB_PATH))
+
+    def tries_read(self, restarts, state):
+        ident = self.upgraded()
+        self.job_object({"active": 1})
+        self.pod(restarts, state=state)
+        return self.look(ident)
+
+    def test_a_running_container_has_failed_as_often_as_it_restarted(self):
+        self.assertIn("4 tries so far", self.tries_read(4, "running")["message"])
+
+    def test_a_container_that_just_failed_counts_that_failure(self):
+        self.assertIn("4 tries so far", self.tries_read(3, "terminated")["message"])
+
+    def test_the_fifth_failure_ends_it_in_each_shape(self):
+        for restarts, state in ((5, "running"), (4, "waiting"), (4, "terminated")):
+            with self.subTest(state=state):
+                self.setUp()
+                self.assertEqual("failed", self.tries_read(restarts, state)["status"])
+
+    def test_four_failures_do_not_end_it_in_each_shape(self):
+        for restarts, state in ((4, "running"), (3, "waiting"), (3, "terminated")):
+            with self.subTest(state=state):
+                self.setUp()
+                self.assertEqual("running", self.tries_read(restarts, state)["status"])
+
+    def test_a_pod_of_the_job_from_before_the_upgrade_does_not_end_it(self):
+        ident = self.upgraded()                  # the Complete Job from before is still there
+        self.pod(9)                              # and a pod of it once failed many times
+        self.assertEqual("running", self.look(ident)["status"])
+
+    def test_one_restart_is_not_called_failing(self):
+        ident = self.upgraded()
+        self.job_object({"active": 1})
+        self.pod(1)
+        self.assertEqual("Helm is running", self.look(ident)["message"])
+
+    def test_a_pod_of_another_job_is_not_read_as_this_ones(self):
+        ident = self.upgraded()
+        self.job_object({"active": 1})
+        self.pod(9, owner="uid-of-an-older-job")
+        self.assertEqual("Helm is running", self.look(ident)["message"])
+
+    def test_pods_that_cannot_be_read_leave_it_running(self):
+        ident = self.upgraded()
+        self.job_object({"active": 1})
+        self.pod(4)
+        self.kube.fail("/api/v1/namespaces/kube-system/pods", 500, times=5)
+        job = self.look(ident)
+        self.assertEqual(("running", "Helm is running"), (job["status"], job["message"]))
 
     def test_a_failed_condition_that_is_false_does_not_end_it(self):
         ident = self.upgraded()
@@ -743,6 +877,107 @@ class HelmJobTests(unittest.TestCase):
         self.assertEqual("forget", plan["mode"])
         self.assertNotIn("review_title", plan)
 
+    # #1309: a put-back on a chart that is fine, a raw 409, and "is going back" with nothing written.
+    JOB = "/apis/batch/v1/namespaces/kube-system/jobs/helm-install-grafana"
+
+    def test_no_put_back_is_offered_once_helm_has_finished_the_upgrade_after_all(self):
+        ident = self.failed_upgrade()            # the controller did not replace its Job within the wait
+        self.job_object({"succeeded": 1})        # and then did, and Helm finished
+        self.refused(ident, "Helm has since finished")
+        self.assertEqual("8.0.0", self.kube.object(self.CHART)["spec"]["version"])
+
+    def test_no_put_back_is_offered_once_a_job_made_again_has_finished(self):
+        ident = self.upgraded()
+        self.job_object(self.JOB_FAILED)
+        self.assertEqual("failed", self.look(ident)["status"])
+        self.kube.discard(self.JOB)               # deleted, and made again by the controller
+        self.job_object({"succeeded": 1})
+        self.kube.writes.clear()
+        self.refused(ident, "Helm has since finished")
+
+    def test_a_job_made_again_that_failed_again_still_offers_the_put_back(self):
+        ident = self.upgraded()
+        self.job_object(self.JOB_FAILED)
+        self.assertEqual("failed", self.look(ident)["status"])
+        self.kube.discard(self.JOB)
+        self.job_object(self.JOB_FAILED)
+        self.assertEqual("rollback", OPS.cancel_plan(ident)["mode"])
+
+    def test_the_job_from_before_the_upgrade_is_no_sign_that_it_finished(self):
+        ident = self.failed_upgrade()            # the Complete Job from before is still there
+        self.assertEqual("rollback", OPS.cancel_plan(ident)["mode"])
+
+    def on_chart_put(self, *changes):
+        """Each PUT of the chart finds one of these written just before it (the controller's status)."""
+        left = list(changes)
+
+        def answer(method, path, body):
+            if left:
+                self.kube("PATCH", self.CHART, left.pop(0), ctype="application/merge-patch+json")
+        self.kube.react("PUT", self.CHART, answer)
+
+    def test_a_put_back_crossed_by_a_status_write_is_written_again(self):
+        ident = self.failed_upgrade()
+        self.on_chart_put({"status": {"jobName": "helm-install-grafana"}})
+        OPS.cancel(ident)
+        chart = self.kube.object(self.CHART)
+        self.assertNotIn("version", chart["spec"], "as it was before the upgrade")
+        self.assertIsNone(HELM.previous_spec(chart))
+        job = self.look(ident)
+        self.assertEqual("failed", job["status"])
+        self.assertNotIn("409", job["message"])
+        self.assertIn("is going back", job["message"])
+
+    def test_a_running_upgrades_cancel_crossed_by_a_status_write_is_written_again(self):
+        ident = self.upgraded()
+        self.on_chart_put({"status": {"jobName": "helm-install-grafana"}})
+        OPS.cancel(ident)
+        self.assertNotIn("version", self.kube.object(self.CHART)["spec"])
+        self.assertIn("is going back", self.look(ident)["message"])
+
+    def test_status_writes_that_keep_coming_leave_the_failed_job_as_it_was(self):
+        ident = self.failed_upgrade()
+        self.on_chart_put({"status": {"jobName": "a"}}, {"status": {"jobName": "b"}})
+        with self.assertRaises(ValueError) as caught:
+            OPS.cancel(ident)
+        self.assertIn("kept being updated", str(caught.exception))
+        self.assertIn("Nothing was put back", str(caught.exception))
+        first = str(caught.exception).split(": ", 1)[1].split(". ")[0]
+        self.assertNotIn("being put back", first, "says what was being done, not the outcome twice")
+        self.assertLess(len(first) + 30 - len("grafana"), 90, "a summary that stands alone, for names up to 30")
+        self.assertEqual("8.0.0", self.kube.object(self.CHART)["spec"]["version"])
+        job = self.look(ident)
+        self.assertEqual("failed", job["status"])
+        self.assertNotIn("409", job["message"])
+        self.assertTrue(job["cleanable"], "it can be asked again")
+
+    def test_a_running_upgrade_whose_kept_settings_cannot_be_read_offers_no_put_back(self):
+        ident = self.upgraded()
+        self.kube("PATCH", self.CHART, {"metadata": {"annotations": {HELM.PREVIOUS_SPEC: "not json"}}},
+                  ctype="application/merge-patch+json")
+        plan = OPS.cancel_plan(ident)
+        self.assertEqual("forget", plan["mode"])
+        self.assertIn("cannot be read", " ".join(plan["keeps"]))
+        self.kube.writes.clear()
+        OPS.cancel(ident)
+        self.assertEqual([], self.kube.writes)
+
+    def test_kept_settings_unreadable_by_the_time_it_runs_are_not_called_going_back(self):
+        ident = self.upgraded()
+        self.assertEqual("rollback", OPS.cancel_plan(ident)["mode"])
+        mark = OPS._mark_cancelling
+
+        def broken_now(match, *rest):
+            self.kube("PATCH", self.CHART, {"metadata": {"annotations": {HELM.PREVIOUS_SPEC: "not json"}}},
+                      ctype="application/merge-patch+json")
+            return mark(match, *rest)
+        with mock.patch.object(OPS, "_mark_cancelling", broken_now):
+            OPS.cancel(ident)
+        message = self.look(ident)["message"]
+        self.assertNotIn("is going back", message)
+        self.assertIn("Nothing was put back", message)
+        self.assertEqual("8.0.0", self.kube.object(self.CHART)["spec"]["version"])
+
     def test_a_failed_install_does_not_offer_to_delete_its_chart(self):
         self.cancelling()
         ident = self.start()
@@ -858,7 +1093,7 @@ class HelmJobTests(unittest.TestCase):
         self.chart()
         job = self.look(ident)
         self.assertEqual("succeeded", job["status"], "the chart it removed is gone; this is another one")
-        self.assertEqual("Helm removed grafana; a chart of that name has been made since", job["message"])
+        self.assertEqual("Helm removed grafana. A chart with that name has been created since", job["message"])
 
     def test_an_unproved_uninstall_whose_chart_was_made_again_does_not_call_it_gone(self):
         self.cancelling()

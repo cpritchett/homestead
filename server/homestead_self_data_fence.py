@@ -25,6 +25,77 @@ from homestead_storage_journal import Held, identity, shape
 
 
 MARKER = ".self-data-handoff-v1.json"
+# Who holds the activity lock (#1305): each session's activity (a terminal,
+# an app console, a VM console) writes a small record beside the lock - its
+# kind, the person, the host, since when - and holds its own lock on that
+# record while it runs. Other activity (a write, a cache) writes none. A
+# refusal names only records whose lock is still held: a crashed holder's
+# record is stale, skipped and removed. A record never refuses anything by itself.
+HOLDER_PREFIX = ".self-data-holder-v1-"
+HOLDER_KINDS = ("terminal", "app-console", "vm-console")
+HOLDER_BYTES = 1024
+HOLDER_TMP_STALE = 300   # seconds: a temporary record left this long was never renamed
+HOLDERS_READ = 64
+HOLDER_HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
+_described = threading.local()
+_live_lock = threading.Lock()
+# This process's own records, ident -> record. They are never opened again
+# while held: on NFS flock is a POSIX lock, and closing any handle to the
+# file drops it, so another replica would take the record as stale.
+_live = {}
+
+
+@contextmanager
+def described(kind, user=None, host=None):
+    """What the activity this thread enters next is, for its holder record."""
+    previous = getattr(_described, "value", None)
+    _described.value = {"kind": kind, "user": user, "host": host}
+    try:
+        yield
+    finally:
+        _described.value = previous
+
+
+def _holder_fields(value):
+    """Only kind, user, host and since, each checked; None when not a record."""
+    if not isinstance(value, dict) or set(value) != {"kind", "user", "host", "since"}:
+        return None
+    kind, user, host, since = value["kind"], value["user"], value["host"], value["since"]
+    if (kind not in HOLDER_KINDS or type(since) is not int or since <= 0
+            or not (user is None or _good_user(user)) or not (host is None or _good_host(host))):
+        return None
+    return {"kind": kind, "user": user, "host": host, "since": since}
+
+
+def _good_user(user):
+    return isinstance(user, str) and 0 < len(user) <= 128 and user.isprintable()
+
+
+def _good_host(host):
+    return isinstance(host, str) and HOLDER_HOST.fullmatch(host) is not None
+
+
+def _when(since):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(since))
+
+
+def _session_words(record):
+    what = {"terminal": "A terminal", "app-console": "An app console", "vm-console": "A VM console"}[record["kind"]]
+    where = f" on host {record['host']}" if record["host"] else ""
+    who = f" by {record['user']}" if record["user"] else ""
+    return f"{what}{where}, opened{who} at {_when(record['since'])}, is still open."
+
+
+def holder_words(records, shown=3):
+    """The refusal's sentences naming what holds the lock, or "" for none."""
+    sessions = sorted(records, key=lambda r: r["since"])
+    words = [_session_words(r) for r in sessions[:shown]]
+    if len(sessions) > shown:
+        more = len(sessions) - shown
+        words.append(f"{more} more {'session is' if more == 1 else 'sessions are'} still open.")
+    if sessions:
+        words.append(f"Close the open {'session' if len(sessions) == 1 else 'sessions'}, then start the move again.")
+    return " ".join(words)
 
 
 class MoveHeld(Held):
@@ -68,7 +139,7 @@ class WriteBarrier:
             os.makedirs(self.directory, exist_ok=True)
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         except OSError:
-            raise DataUnavailable("The shared data activity lock is unavailable; no change was authorized") from None
+            raise DataUnavailable("The shared data lock is unavailable, so no change was allowed") from None
         try:
             info, current = os.fstat(fd), os.lstat(path)
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
@@ -98,13 +169,142 @@ class WriteBarrier:
             except BlockingIOError:
                 raise MoveHeld("Homestead is finishing current work for its data move. Wait before making changes") from None
             except OSError:
-                raise DataUnavailable("The shared data activity lock is unavailable; no change was authorized") from None
+                raise DataUnavailable("The shared data lock is unavailable, so no change was allowed") from None
             self.local.depth = 1
             _as_move(self.check)  # Fence may have been published while opening the lock.
-            yield
+            record = self._hold()
+            try:
+                yield
+            finally:
+                self._unhold(record)
         finally:
             self.local.depth = 0
             os.close(fd)
+
+    def _holder_path(self, ident, suffix=".json"):
+        return os.path.join(self.directory, f"{HOLDER_PREFIX}{ident}{suffix}")
+
+    def _hold(self):
+        """Write this activity's holder record, locked before it is visible:
+        a temporary file, locked, written, then renamed into place (the lock
+        stays with the file). Best effort: a record that cannot be written
+        costs only the name in a refusal. Only a session writes one.
+        -> (fd, ident) or None."""
+        value = getattr(_described, "value", None) or {}
+        if value.get("kind") not in HOLDER_KINDS:
+            return None
+        user, host = value.get("user"), value.get("host")
+        record = {"kind": value["kind"],
+                  "user": user if _good_user(user) else None, "host": host if _good_host(host) else None,
+                  "since": int(time.time())}
+        ident, fd = os.urandom(12).hex(), None
+        temporary = self._holder_path(ident, ".tmp")
+        try:
+            fd = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.write(fd, json.dumps(record, separators=(",", ":")).encode())
+            with _live_lock:
+                _live[ident] = dict(record)
+            os.rename(temporary, self._holder_path(ident))
+            return fd, ident
+        except OSError:
+            with _live_lock:
+                _live.pop(ident, None)
+            if fd is not None:
+                os.close(fd)
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+            return None
+
+    def _unhold(self, record):
+        """Remove the record while still holding its lock, then let it go."""
+        if record is None:
+            return
+        fd, ident = record
+        try:
+            os.unlink(self._holder_path(ident))
+        except OSError:
+            pass  # left behind, it is stale once its lock goes: skipped and removed
+        finally:
+            with _live_lock:
+                _live.pop(ident, None)
+            os.close(fd)
+
+    def holders(self):
+        """The holder records whose holder still runs, as far as can be read.
+        A record whose lock nobody holds is a crashed holder's: removed.
+        This process's own records come from memory, never from their files;
+        another's is judged only by trying its lock on a handle opened here."""
+        try:
+            names = sorted(name for name in os.listdir(self.directory) if name.startswith(HOLDER_PREFIX))
+        except OSError:
+            return []
+        self._drop_old_temporaries([name for name in names if name.endswith(".tmp")])
+        found = []
+        for name in [name for name in names if name.endswith(".json")][:HOLDERS_READ]:
+            ident, path = name[len(HOLDER_PREFIX):-len(".json")], os.path.join(self.directory, name)
+            with _live_lock:
+                ours = _live.get(ident)
+            if ours is not None:
+                found.append(dict(ours))
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                continue
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > HOLDER_BYTES:
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass  # its holder still runs
+                except OSError:
+                    continue
+                else:
+                    current = os.lstat(path)
+                    if (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino):
+                        os.unlink(path)
+                    continue
+                try:
+                    record = _holder_fields(json.loads(os.read(fd, HOLDER_BYTES + 1)))
+                except (ValueError, UnicodeError):
+                    record = None
+                if record is not None:
+                    found.append(record)
+            except OSError:
+                continue
+            finally:
+                os.close(fd)
+        return found
+
+    def _drop_old_temporaries(self, names):
+        """A temporary record is renamed within moments of being written: one
+        left for minutes is a crashed writer's. This process's own are kept."""
+        for name in names:
+            ident = name[len(HOLDER_PREFIX):-len(".tmp")]
+            with _live_lock:
+                if ident in _live:
+                    continue
+            path = os.path.join(self.directory, name)
+            try:
+                if time.time() - os.lstat(path).st_mtime > HOLDER_TMP_STALE:
+                    os.unlink(path)
+            except OSError:
+                continue
+
+    def _not_finished(self):
+        """The refusal when activity outlasts the freeze: what holds it, when
+        records say, else the plain sentence."""
+        try:
+            named = holder_words(self.holders())
+        except Exception:
+            named = ""
+        return " ".join(filter(None, ("Current Homestead activity has not finished.", named,
+                                      "No copy or shutdown was authorized")))
 
     @contextmanager
     def freeze(self, timeout=30):
@@ -123,10 +323,10 @@ class WriteBarrier:
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
-                        raise Held("Current Homestead activity has not finished. No copy or shutdown was authorized") from None
+                        raise Held(self._not_finished()) from None
                     time.sleep(.05)
                 except OSError:
-                    raise Held("The data activity lock could not be acquired; no copy or shutdown was authorized") from None
+                    raise Held("The data lock could not be taken, so no copy or shutdown was allowed") from None
             self.local.depth = 1
             self.check()
             yield
@@ -176,7 +376,7 @@ def mounted_data(directory):
     except Held:
         raise
     except Exception:
-        raise Held("The running process could not verify its data mount; no move was authorized") from None
+        raise Held("The running process could not confirm its data volume, so no move was allowed") from None
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -255,7 +455,7 @@ def read_marker(directory):
                 after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
             raise Held("The data handoff marker changed while reading it")
     except (OSError, UnicodeError):
-        raise Held("The data handoff marker cannot be read; data access must be recovered") from None
+        raise Held("The handover marker cannot be read. Access to the data must be recovered.") from None
     if len(raw) > 8192:
         raise Held("The data handoff marker is invalid")
     try:
@@ -273,7 +473,7 @@ def read_marker(directory):
         if value["source"] == value["destination"] or value["source_uid"] == value["destination_uid"]:
             raise ValueError()
     except (ValueError, TypeError, KeyError, UnicodeError):
-        raise Held("The data handoff marker is invalid; it cannot authorize startup") from None
+        raise Held("The handover marker is invalid, so it cannot allow Homestead to start") from None
     return value
 
 
@@ -299,7 +499,7 @@ class Fence:
         except Held:
             raise
         except Exception:
-            raise Held("Data handoff state is unavailable; startup and writes remain held") from None
+            raise Held("The handover state is unavailable. Starting and writing stay held.") from None
 
     def _inspect(self):
         marker = read_marker(self.directory)
@@ -325,7 +525,7 @@ class Fence:
                     self.completed_checked = True
                     return {"mode": "done", "writable": True, "operation": saved.state["operation"], "anchor_uid": saved.handle()["uid"], "cleanup": True}
         if marker is None and self.observed_marker:
-            raise Held("The recorded data handoff marker disappeared; it is not safe to resume")
+            raise Held("The recorded handover marker disappeared, so it is not safe to continue")
         self.observed_marker = self.observed_marker or marker is not None
         control = self._anchor()
         if marker is None:
@@ -346,9 +546,9 @@ class Fence:
         if "pointer_receipt" not in state:
             return self.recovery(control)
         if state.get("runtime", {}).get("state") == "held":
-            raise Held("The data move needs a recovery review; startup and writes remain held")
+            raise Held("The data move needs a recovery review. Starting and writing stay held.")
         if state.get("pointer_receipt") != A.pointer_digest(self.namespace, state, marker["anchor_uid"]):
-            raise Held("The data handoff local receipt was not confirmed; startup and writes remain held")
+            raise Held("The local handover record was not confirmed. Starting and writing stay held.")
         plan = state.get("plan", {})
         if (state["source"]["name"], state["source"]["uid"], state["destination"],
                 plan.get("destination_pvc", {}).get("uid")) != (
@@ -356,7 +556,7 @@ class Fence:
             raise Held("The local data handoff receipt no longer matches the reviewed volumes")
         entries = state["journal"]["ref"]["storage_writes"]
         if any(e["state"] != "accepted" for e in entries):
-            raise Held("The data handoff has an unresolved request; no jobs will be resumed")
+            raise Held("The handover has an unsettled request, so no jobs are resumed")
         if state.get("recovery", {}).get("action") == "return-original":
             starts = [e for e in entries if e["step"] == "recover-start" and e["method"] == "PUT"
                       and e["target"]["path"] == f"/apis/apps/v1/namespaces/{self.namespace}/deployments/{self.deployment}"]
@@ -380,7 +580,7 @@ class Fence:
                     "anchor_uid": marker["anchor_uid"], "source_binding": binding}
         phase = state["phase"]
         if phase not in ("start", "done") or state.get("copy_receipt", {}).get("state") != "verified":
-            raise Held("Homestead is held while its data is being moved; the coordinator owns progress")
+            raise Held("Homestead is held while its data is being moved. The coordinator runs the move.")
         dep_path = f"/apis/apps/v1/namespaces/{self.namespace}/deployments/{self.deployment}"
         starts = [e for e in entries if e["step"] == "start" and e["method"] == "PUT" and e["target"]["path"] == dep_path]
         releases = [e for e in entries if e["step"] == "release-copy" and e["method"] == "DELETE" and e["target"]["kind"] == "Job"]
@@ -410,7 +610,7 @@ class Fence:
             control = self._anchor().load(operation=obj["metadata"]["labels"][A.LABEL], uid=identity(obj)["uid"])
         state = control.state
         if state["phase"] != "prepare" or "pointer_receipt" in state or state["journal"]["ref"]["storage_writes"]:
-            raise Held("This move has been handed over. Recovery must inspect both retained volumes; automatic rollback is not safe")
+            raise Held("This move has been handed over. Recovery must check both kept volumes, because an automatic rollback is not safe.")
         marker = read_marker(self.directory)
         if marker is not None and marker != A.pointer(self.namespace, state, control.handle()["uid"]):
             raise Held("The local move receipt does not match this preparation")
@@ -452,7 +652,7 @@ class Fence:
         if len(volumes) != 1 or volumes[0].get("persistentVolumeClaim", {}).get("readOnly"):
             raise Held("The current Homestead data claim cannot be verified")
         if volumes[0].get("persistentVolumeClaim", {}).get("claimName") != marker["destination"]:
-            raise Held("This pod still mounts the original data volume; its jobs must not resume")
+            raise Held("This pod still mounts the original data volume, so its jobs must not resume")
         expected = plan["destination_pvc"]
         pvc = self.read(f"/api/v1/namespaces/{self.namespace}/persistentvolumeclaims/{marker['destination']}")
         pv = self.read("/api/v1/persistentvolumes/" + plan["destination_pv"]["name"])
@@ -485,4 +685,4 @@ class Fence:
             return
         result = self.inspect()
         if not result["writable"]:
-            raise Held("Homestead is verifying its new data volume; changes and background jobs are held")
+            raise Held("Homestead is checking its new data volume. Changes and background jobs are held.")

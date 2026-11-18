@@ -33,6 +33,7 @@ from datetime import datetime
 import urllib.error
 import xml.etree.ElementTree as ET
 
+import homestead_job_errors as ERRORS
 import homestead_kube as KUBE
 import homestead_names as NAMES
 import homestead_cdi_cleanup as CDI_CLEANUP
@@ -89,17 +90,58 @@ def cancel_plan(item):
         return {"can": False, "why_not": "This older import kept no record of what it made: review its volumes under Volumes"}
     where = _where(ref)
     disks = ", ".join(d["dv"] for d in ref.get("disks") or [])
-    if ref.get("phase") in ("leaving", "clearing"):
+    if ref.get("phase") in ("leaving", "clearing") or _cleanup_keeps_disks(ref):
         # The copy is over and the job has told the person these disks are kept.
         return {"mode": "stop", "action": "Finish ending the import and keep its disks", "severity": "low", "needs": "operator",
                 "undo": ["Removes its copy Job and Secret: the copy is over"] +
-                        (["Clears CDI's temporary storage: the disks are finished"] if ref["phase"] == "clearing" else []),
-                "keeps": [f"The disks ({disks}) are kept, with what CDI has of them: this doesn't remove them",
+                        (["Clears CDI's temporary storage: the disks are finished"] if ref["phase"] != "leaving" else []),
+                "keeps": [f"The disks ({disks}) are kept" + ("" if _cleanup_keeps_disks(ref) else ", with what CDI has of them")
+                          + ". This does not remove them.",
                           f"The VM on {where} is unchanged"]}
     return {"mode": "stop", "action": "Stop the import and remove its disks", "severity": "medium", "needs": "operator",
             "undo": [f"Stops the copy from {where}", f"Removes the disks it was making ({disks}) and their temporary storage"],
-            "keeps": [f"The VM on {where} is unchanged",
-                      "A volume on a class that keeps released data (Retain) stays under Volumes until you remove it"]}
+            "keeps": ["A disk that a VM or an app uses is kept, with its storage",
+                      f"The VM on {where} is unchanged",
+                      "A volume on a class that keeps released data (Retain) stays under Volumes until it is removed"]}
+
+
+def _cleanup_keeps_disks(ref):
+    """The clean-up after the disks arrived: the VM is made from them, or the job said they are kept."""
+    return ref.get("phase") == "cleanup" and ref.get("cleanup_keep_disks", ref.get("cleanup_outcome") == "succeeded")
+
+
+def _in_use(ns, work, names):
+    """{disk: [who uses it]}: a VM or VMI naming it, or a pod mounting its claim. CDI's
+    own workers are owned by a claim and are not users. A list that can't be read
+    raises: unread isn't unused."""
+    pods = [pod for pod in CDI_CLEANUP.RESOURCES.items(kget, f"/api/v1/namespaces/{ns}/pods")
+            if not any(row.get("kind") == "PersistentVolumeClaim"
+                       for row in pod["metadata"].get("ownerReferences") or [])]
+    users = {}
+    for name in names:
+        who = [f"VM {vm}" for vm in CDI_CLEANUP.vm_users(kget, ns, {name})]
+        who += [f"pod {pod}" for pod, _ in CDI_CLEANUP.other_pods(pods, work, {name})]
+        if who:
+            users[name] = who
+    return users
+
+
+def _kept_words(users):
+    """'VM x uses a, so it is kept.', one sentence per set of users, cause first. A disk
+    whose last check went unanswered has no users listed."""
+    by_users = {}
+    for name, who in users.items():
+        by_users.setdefault(" and ".join(who), []).append(name)
+    words = []
+    for who, names in by_users.items():
+        one = len(names) == 1
+        if not who:
+            words.append(f"Kubernetes did not say whether a VM uses {', '.join(names)}, "
+                         f"so {'it is' if one else 'they are'} kept.")
+            continue
+        words.append(f"{who[0].upper()}{who[1:]} {'use' if ' and ' in who else 'uses'} {', '.join(names)}, "
+                     f"so {'it is' if one else 'they are'} kept.")
+    return " ".join(words)
 
 
 def cancel_run(item, _options):
@@ -107,34 +149,63 @@ def cancel_run(item, _options):
     if ref.get("phase") == "leaving":
         state, _, detail = CDI_CLEANUP.leave(item, kget, ksend)
         if state == "running":
-            raise ValueError("its copy Job can't be removed yet, and the job keeps trying. Its disks are kept")
+            raise ValueError("its copy Job cannot be removed yet, and the job keeps trying. Its disks are kept.")
         return detail
     if ref.get("phase") == "clearing":
         # A job being cancelled refuses checkpoints, and the store saves this one when it ends.
         state, _, detail = _clear_finished(ref, item, checkpoint=lambda _: None)
         if state == "running":
-            raise ValueError("its temporary storage can't be cleared yet, and the job keeps trying. Its disks are kept")
+            raise ValueError("its temporary storage cannot be cleared yet, and the job keeps trying. Its disks are kept.")
+        return detail
+    if _cleanup_keeps_disks(ref):
+        # The VM is made from these disks, or the job said they are kept: finish the
+        # clean-up that keeps them, as the clearing above does.
+        state, _, detail = CDI_CLEANUP.finish(item, kget, ksend, lambda _: None)
+        if state == "running":
+            raise ValueError("its temporary storage cannot be cleared yet, and the job keeps trying. Its disks are kept.")
         return detail
     ns, stamp = ref["namespace"], ref["cdi_cleanup"]["id"]
+    try:
+        users = _in_use(ns, {"disks": ref["cdi_cleanup"].get("disks") or {}}, [d["dv"] for d in ref.get("disks") or []])
+    except Exception:
+        raise ValueError("Kubernetes did not say whether a VM or an app uses the import's disks. "
+                         "Nothing was removed and the disks are kept. Press Cancel again.") from None
     paths = []
     for disk in ref.get("disks") or []:
         if disk.get("job"):
             paths += [f"/apis/batch/v1/namespaces/{ns}/jobs/{disk['job']}",
                       f"/api/v1/namespaces/{ns}/secrets/{disk['job']}-upload"]
-        paths.append(f"{CDI_API}/namespaces/{ns}/datavolumes/{disk['dv']}")
+        if disk["dv"] not in users:
+            paths.append(f"{CDI_API}/namespaces/{ns}/datavolumes/{disk['dv']}")
     removed, foreign = 0, []
     for path in paths:
         found = CDI_CLEANUP.RESOURCES.optional(kget, path)
         if not found:
             continue
+        name = path.rsplit("/", 1)[-1]
         if ((found.get("metadata") or {}).get("annotations") or {}).get(CDI_CLEANUP.STAMP) != stamp:
-            foreign.append(path.rsplit("/", 1)[-1])
+            foreign.append(name)
             continue
+        if path.startswith(CDI_API):
+            # Asked again just before the delete: this narrows the gap since the first
+            # check, but cannot close it (making a VM does not change the DataVolume).
+            try:
+                late = [f"VM {vm}" for vm in CDI_CLEANUP.vm_users(kget, ns, {name})]
+            except Exception:
+                late = []
+                users[name] = late
+            if late:
+                users[name] = late
+            if name in users:
+                continue
         CDI_CLEANUP.RESOURCES.delete(kget, ksend, path, found)
         removed += 1
     ref.update(phase="failed", retain_resources=False)
-    note = (f"; {', '.join(foreign)} belong to another import and were left" if foreign else "")
-    return f"Stopped; removed {removed} of the import's objects and their temporary storage{note}. The VM on {_where(ref)} is unchanged"
+    note = (f". {', '.join(foreign)} belong to another import and are kept" if foreign else "")
+    storage = " and their temporary storage" if len(users) < len(ref.get("disks") or []) else ""
+    kept = f"{_kept_words(users)} " if users else ""
+    return (f"Stopped. {kept}Removed {removed} of the import's objects{storage}{note}. "
+            f"The VM on {_where(ref)} is not changed.")
 
 
 # ------------------------------------------------------------ reading Unraid
@@ -375,8 +446,8 @@ def storage_room(disks, storage_class=""):
            "level": "unknown", "blockers": [], "warnings": []}
 
     def unknown(why):
-        return {**out, "warnings": [f"{why}, so Homestead cannot check it has room for {_gib(needed)} GiB; "
-                                    "make sure it does before importing"]}
+        return {**out, "warnings": [f"{why}, so Homestead cannot check that it has room for {_gib(needed)} GiB. "
+                                    "Make sure it does before importing."]}
     try:
         rows = storage_classes() if storage_classes else None
     except Exception:
@@ -409,9 +480,9 @@ def storage_room(disks, storage_class=""):
     usable = sum(1 for n in nodes if n)
     if usable < copies:
         out["blockers"].append(f"Not enough room on {name}: it keeps {copies} copies of a disk, each on a different "
-                               f"node, and {usable} node{'' if usable == 1 else 's'} {'has' if usable == 1 else 'have'} "
-                               f"room for one. These disks need {_gib(needed)} GiB{with_copies}; free some space "
-                               "or add a disk first")
+                               f"host, and {usable} host{'' if usable == 1 else 's'} {'has' if usable == 1 else 'have'} "
+                               f"room for one. These disks need {_gib(needed)} GiB{with_copies}. Free some space "
+                               "or add a disk first.")
     elif needed > free + 0.05:
         out["blockers"].append(f"Not enough room on {name}: these disks need {_gib(needed)} GiB{with_copies}, and "
                                f"it can still place {_gib(free)} GiB. Free some space, add a disk, or leave a disk out")
@@ -471,25 +542,25 @@ def plan(dom, facts):
     for cd in dom["cdroms"]:
         if cd["path"]:
             dropped.append({"what": "CD-ROM", "detail": cd["path"].rsplit("/", 1)[-1],
-                            "reason": "an ISO is only needed to install; add one in Edit VM if you still need it"})
+                            "reason": "an ISO is only needed to install. Add one in Edit VM if it is still needed."})
     for dev in dom["hostdevs"]:
         dropped.append({"what": "GPU or PCI device" if dev["type"] == "pci" else "USB device" if dev["type"] == "usb" else "Device",
                         "detail": dev["id"], "hardware": True,
-                        "reason": "passthrough is tied to Unraid's hardware; add it from Homestead's hardware devices in Edit VM"})
+                        "reason": "passthrough is tied to Unraid's hardware. Add it from Homestead's hardware devices in Edit VM."})
     for extra in dom["nics"][1:]:
         dropped.append({"what": "Second network card", "detail": extra["bridge"] + " " + extra["mac"],
                         "reason": "a Homestead VM starts with one network card"})
     if dom["pinned"]:
         dropped.append({"what": "CPU pinning", "detail": "vcpupin",
-                        "reason": "Unraid's own tuning for its cores; the core count comes across"})
+                        "reason": "Unraid's own tuning for its cores. The number of cores is kept."})
     machine = dom["machine"]
     notes = []
     if dom["tpm"]:
-        notes.append("its TPM comes across as a new one - Unraid keeps the old one's contents - so BitLocker, "
-                     "if it is on, asks once for its recovery key")
+        notes.append("its TPM is created new, because Unraid keeps the contents of the old one. If BitLocker "
+                     "is on, it asks once for its recovery key")
     if machine and "q35" not in machine:
-        notes.append(f"{machine} becomes q35, the only machine type KubeVirt runs; Linux doesn't mind, "
-                     "and Windows finds its devices again on first boot")
+        notes.append(f"{machine} becomes q35, the only machine type KubeVirt runs. Linux is not affected, "
+                     "and Windows finds its devices again when it first starts")
     nic = dom["nics"][0] if dom["nics"] else {}
     unraid_state = dom.get("state", "")
     return {
@@ -539,7 +610,7 @@ def listing(source):
     if not found["virsh"]:
         return {"source": source, "kind": src.get("kind"), "virsh": False, "proxmox": found["qm"], "vms": []}
     if not found["complete"]:
-        raise ValueError("Unraid's VM list was cut short; try again")
+        raise ValueError("Unraid's VM list was incomplete. Try again.")
     vms = []
     for name, state, xml in found["domains"]:
         try:
@@ -571,9 +642,9 @@ def shutdown(source, vm):
     src = _source(source)
     if src.get("kind") == "proxmox":
         IMP.run_probe(f"vm-off-{source}", IMP._ssh_script(src, PROXMOX.shutdown_command(found["vmid"])), src, timeout=70)
-        return {"ok": True, "message": f"Asked {source} to shut {found['name']} down; it shows as stopped once the guest has stopped"}
+        return {"ok": True, "message": f"Asked {source} to shut {found['name']} down. It shows as stopped once the guest has stopped."}
     IMP.run_probe(f"vm-off-{source}", IMP._ssh_script(src, "virsh shutdown --domain " + shlex.quote(vm)), src, timeout=60)
-    return {"ok": True, "message": f"Asked {source} to shut {vm} down; it shows as shut off once the guest has stopped"}
+    return {"ok": True, "message": f"Asked {source} to shut {vm} down. It shows as shut off once the guest has stopped."}
 
 
 # ------------------------------------------------------------ importing
@@ -586,7 +657,7 @@ def _upload_url():
         rows = []
     namespace = (rows[0].get("metadata") or {}).get("namespace", "cdi") if rows else ""
     if not namespace:
-        raise ValueError("CDI's upload proxy was not found; the containerized data importer (CDI) is needed to import VM disks")
+        raise ValueError("CDI's upload proxy was not found. The containerized data importer (CDI) is needed to import VM disks.")
     return f"https://cdi-uploadproxy.{namespace}.svc/v1beta1/upload", namespace
 
 
@@ -680,10 +751,10 @@ def copy_script(src, vm, path, size):
     ssh = lambda remote: IMP._ssh_script(src, remote)
     if src.get("kind") == "proxmox":
         check = [f"state=$({ssh(PROXMOX.status_command(vm))})",
-                 "[ \"$state\" = 'stopped' ] || { echo \"HSVM-FAILED VM $vm is ${state:-unknown} on Proxmox again; its disk was not copied\"; exit 5; }"]
+                 "[ \"$state\" = 'stopped' ] || { echo \"HSVM-FAILED VM $vm is ${state:-unknown} on Proxmox again. Its disk was not copied\"; exit 5; }"]
     else:
         check = [f"state=$({ssh('virsh domstate --domain ' + shlex.quote(vm))} | head -n 1)",
-                 "[ \"$state\" = 'shut off' ] || { echo \"HSVM-FAILED $vm is $state on Unraid again; its disk was not copied\"; exit 5; }"]
+                 "[ \"$state\" = 'shut off' ] || { echo \"HSVM-FAILED $vm is $state on Unraid again. Its disk was not copied\"; exit 5; }"]
     return "\n".join([
         "set -eu", "set -o pipefail",
         # The name is Unraid's free text: a shell variable, never part of a command.
@@ -698,7 +769,7 @@ def copy_script(src, vm, path, size):
         f"if {IMP.SOURCE_SSH.command(src, 'cat -- ' + shlex.quote(path), compress=True)} | meter | curl -sS --fail-with-body --cacert /ca/ca.crt -X POST -T - "
         "-H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/octet-stream' \"$UPLOAD_URL\"",
         "then echo HSVM-DONE",
-        "else code=$?; echo \"HSVM-FAILED Disk stream or CDI upload exited with status $code; see the disk copy output\"; exit \"$code\"; fi",
+        "else code=$?; echo \"HSVM-FAILED Disk stream or CDI upload exited with status $code. See the disk copy output\"; exit \"$code\"; fi",
     ])
 
 
@@ -831,7 +902,7 @@ def copy_output(source, disk):
         if rate is not None:
             parts.append(f"{rate / 1024 ** 2:.1f} MiB/s")
         if sample["percent"] >= 100:
-            parts.append("Stream transferred; waiting for CDI to finish")
+            parts.append("Data sent. Waiting for CDI to finish.")
         elif eta is not None:
             parts.append(f"ETA {eta // 3600}h {(eta % 3600) // 60}m {eta % 60}s")
         elif sample["coarse"]:
@@ -844,11 +915,11 @@ def copy_output(source, disk):
         result["progress"] = {key: samples[-1][key] for key in ("percent", "bytes", "total_bytes", "bytes_per_second", "eta_seconds", "coarse")}
         if samples[-1]["coarse"]:
             result["note"] = " ".join(filter(None, [source.get("note"),
-                "This older job reports whole percentages. Repeated values do not confirm a stalled copy; speed and ETA cannot be measured from this output."]))
+                "This older job reports whole percentages. Repeated values do not mean the copy has stalled. Speed and time left cannot be measured from this output."]))
     return result
 
 
-def failure_reason(log, fallback="the copy stopped; inspect its disk copy output"):
+def failure_reason(log, fallback="the copy stopped. Check its disk copy output"):
     """A percentage is progress, never an error. Keep the actual transport error."""
     lines = [line.strip() for line in str(log or "").splitlines() if line.strip()
              and not _copy_sample(line, 1) and line.strip() != "HSVM-DONE"]
@@ -939,12 +1010,12 @@ def _fail(ref, message, item=None):
     _save_output(ref)
     if ref.get("cdi_cleanup"):
         ref.update(phase="cleanup", cleanup_outcome="failed",
-                   cleanup_detail=message + f"; the VM on {_where(ref)} is unchanged")
+                   cleanup_detail=message + f". The VM on {_where(ref)} is not changed.")
         return CDI_CLEANUP.finish(item, kget, ksend, OPS.checkpoint)
     # Older jobs lack identity receipts. Never delete a retry's disks by name.
     ref["phase"] = "failed"
-    return "failed", 100, (message + "; this older import has no cleanup receipt; review its disconnected volumes. "
-                           f"The VM on {_where(ref)} is unchanged")
+    return "failed", 100, (message + ". This older import has no cleanup record, so review its disconnected volumes. "
+                           f"The VM on {_where(ref)} is not changed.")
 
 
 # How long CDI may keep an import waiting. Ready to receive takes a claim and a
@@ -955,14 +1026,26 @@ def _fail(ref, message, item=None):
 READY_LIMIT = 30 * 60
 FINISH_LIMIT = 6 * 60 * 60
 MESSAGE_LIMIT = 500   # what the job list keeps of a message
-REMOVE_THERE = "An admin can remove what you don't want under Import > Disk images."
+REMOVE_THERE = "An admin can remove anything not wanted under Import > Disk images."
 CLEAR_LIMIT = 30 * 60   # for clearing finished disks' temporary storage, which no VM waits on
 _clock = time.time   # a seam for the tests
 
 
 def _waited(ref, key, limit):
+    """Has this wait lasted limit, with the jobs loop looking throughout? A gap
+    in looking (Homestead down, the clock stepped) says nothing about CDI, so
+    the wait starts again, as for disk retire and failed reads
+    (homestead_job_errors.GAP, #1328). The last look is saved at most once per
+    LAST_EVERY; a wait saved by an older Homestead as one time starts again."""
     now = _clock()
-    return now - ref.setdefault(key, now) >= limit
+    state = ref.get(key) if isinstance(ref.get(key), dict) else {}
+    since, last = state.get("since"), state.get("last")
+    if last is None or since is None or last > now or now - last > ERRORS.GAP:
+        since = last = now
+    elif now - last >= ERRORS.LAST_EVERY:
+        last = now
+    ref[key] = {"since": since, "last": last}
+    return now - since >= limit
 
 
 def _count(disks):
@@ -977,9 +1060,9 @@ def _fit(named, counted):
 
 def _what_then(ref):
     # Import's Create VM takes one disk, and nothing attaches another to a VM yet.
-    return ("make the VM from it under Import and check it boots: its bus, MAC and TPM aren't carried over. If not, "
+    return ("create the VM from it under Import and check that it starts, because its bus, MAC and TPM are not carried over. If it does not, "
             "import again under another name" if len(ref["disks"]) == 1 else
-            "a VM can be made from one disk under Import, and Homestead can't attach the others yet; otherwise import "
+            "a VM can be created from one disk under Import, but not with the others yet. Otherwise, import "
             "again under another name")
 
 
@@ -999,6 +1082,122 @@ def _stop_following(ref, item, phases):
     return _end_keeping_disks(ref, item, _fit(
         words(", ".join(unfinished), ", ".join(finished), "is" if len(finished) == 1 else "are"),
         words(_count(unfinished), _count(finished), "is" if len(finished) == 1 else "are")))
+
+
+def _journalled(ref, item):
+    """The VM create's writes, recorded in the job as they go (#1329): each POST
+    is saved as an intent before it is sent, then with the uid Kubernetes
+    answered with, so a restart part way knows what this try created. A DELETE
+    commit_vm sends for a refused VM marks its object removed."""
+    journal = ref["vm_writes"]
+
+    def send(method, path, body=None, **kwargs):
+        if method == "POST" and isinstance(body, dict):
+            entry = {"path": f"{path.partition('?')[0]}/{(body.get('metadata') or {}).get('name', '')}",
+                     "kind": body.get("kind", ""), "phase": "intent"}
+            journal.append(entry)
+            OPS.checkpoint(item)
+            try:
+                answer = ksend(method, path, body, **kwargs)
+            except urllib.error.HTTPError as error:
+                entry["phase"] = "refused" if KUBE.definite_refusal(error.code) else "uncertain"
+                OPS.checkpoint(item)
+                raise
+            except Exception:
+                entry["phase"] = "uncertain"
+                OPS.checkpoint(item)
+                raise
+            entry.update(phase="accepted", uid=((answer or {}).get("metadata") or {}).get("uid", "") if isinstance(answer, dict) else "")
+            OPS.checkpoint(item)
+            return answer
+        answer = ksend(method, path, body, **kwargs)
+        if method == "DELETE":
+            for entry in journal:
+                if entry["path"] == path.partition("?")[0] and entry["phase"] == "accepted":
+                    entry["phase"] = "removed"
+        return answer
+    return send
+
+
+class MayExist(ValueError):
+    """A VM create cut off once the VM was sent: the VM may exist. Its words are the whole ending."""
+
+
+def _vm_sent(ref):
+    """The record of the VM itself, when this try sent it and it was not refused outright."""
+    return next((e for e in ref.get("vm_writes") or [] if e["kind"] == "VirtualMachine" and e["phase"] != "refused"), None)
+
+
+def _named(entry):
+    return entry["path"].rsplit("/", 1)[-1]
+
+
+def _left(ref):
+    """What this try created and is still there, as far as its record shows."""
+    return ", ".join(_named(e) for e in ref.get("vm_writes") or [] if e["phase"] in ("accepted", "intent", "uncertain"))
+
+
+def _after_cut_off(ref, item):
+    """An earlier try of the VM create was cut off part way. Once the VM itself
+    was sent it may have been created, so everything is kept and a person
+    checks it. Before that, what the try created is removed, each by the uid
+    its POST answered with (one created again under the name since is not
+    this one's); one sent with no answer may be there, so it is kept. Raises
+    ValueError, the import's refused ending, when anything is kept."""
+    journal = ref.get("vm_writes")
+    if not journal:
+        return
+    # A VM refused outright made no VM; one sent with any other outcome may have.
+    vm = _vm_sent(ref)
+    if vm:
+        how = "Kubernetes accepted" if vm["phase"] in ("accepted", "removed") else "was sent with no answer"
+        name = _named(vm)
+        said = (f"The VM create was cut off after Kubernetes accepted {name}." if how == "Kubernetes accepted" else
+                f"The VM create was cut off after {name} was sent with no answer.")
+        raise MayExist(f"{said} {name} may exist, so it is kept with everything created for it. "
+                       "Check it under Virtual machines.")
+    for entry in journal:
+        if entry["phase"] != "accepted" or not entry.get("uid"):
+            continue
+        try:
+            KUBE.delete_if_present(entry["path"], {"apiVersion": "v1", "kind": "DeleteOptions",
+                                                    "preconditions": {"uid": entry["uid"]}}, send=ksend)
+            entry["phase"] = "removed"
+        except urllib.error.HTTPError as error:
+            if error.code != 409 and not KUBE.definite_refusal(error.code):
+                raise           # not known to be refused: the round is asked again
+            error.close()
+            if error.code == 409:   # created again under the name since: not this try's
+                entry["phase"] = "removed"
+        OPS.checkpoint(item)
+    left = _left(ref)
+    ref.pop("vm_writes", None)
+    if left:
+        raise ValueError(f"The VM create was cut off part way. {left} may be what it created, so "
+                         f"{'it is' if ', ' not in left else 'they are'} kept. Check before creating the VM")
+
+
+# The waits with a limit, by phase: a pause there counts toward it (#1329).
+PAUSE_LIMITS = {"disks": ("ready_since", READY_LIMIT), "convert": ("finish_since", FINISH_LIMIT)}
+
+
+def _paused(ref, item, hold):
+    """The import cannot check its temporary storage (CDI_CLEANUP.track). In a
+    wait with a limit, that time counts toward it, so a refusal that lasts ends
+    the import there instead of pausing it for ever. What it cannot check, it
+    does not remove: the import ends keeping the disks."""
+    wait = PAUSE_LIMITS.get(ref["phase"])
+    if not wait or not _waited(ref, *wait):
+        return hold
+    limit = wait[1]
+    how_long = f"{limit // 3600} hours" if limit >= 3600 else f"{limit // 60} minutes"
+    reason = hold[2].removeprefix("Import paused: ")[:160].rstrip(".")
+    vm = _vm_sent(ref)    # an earlier create cut off once the VM was sent: it may exist
+    stopped = (f"This import has stopped. {_named(vm)} may exist, so it is kept. Check it under Virtual machines."
+               if vm else "This import has stopped, and no VM was created.")
+    return _end_keeping_disks(ref, item, (
+        f"Homestead could not check the import's temporary storage for {how_long}. The last check said {reason}. "
+        f"{stopped} The VM on {_where(ref)} is unchanged. Nothing of the disks was removed. {REMOVE_THERE}"))
 
 
 def _end_keeping_disks(ref, item, detail):
@@ -1023,8 +1222,8 @@ def _copy_job_gone(ref, item, gone, phases):
     one = len(gone) == 1
 
     def head(jobs):
-        return (f"{jobs}, so Homestead can't tell how {'that copy' if one else 'those copies'} ended. No VM was made. "
-                f"The VM on {_where(ref)} is unchanged. ")
+        return (f"{jobs}, so Homestead cannot tell how {'that copy' if one else 'those copies'} ended. No VM was created. "
+                f"The VM on {_where(ref)} is not changed. ")
     unfinished = [d["dv"] for d, phase in zip(ref["disks"], phases) if phase != "Succeeded"]
     finished = [d["dv"] for d, phase in zip(ref["disks"], phases) if phase == "Succeeded"]
     if unfinished:
@@ -1038,7 +1237,7 @@ def _copy_job_gone(ref, item, gone, phases):
     single = len(ref["disks"]) == 1
     named = "it" if single else "them" if len(gone) == len(ref["disks"]) else ", ".join(finished)
     then = _what_then(ref)
-    what = head(_gone_words(gone)) + (f"CDI reports {named} finished, but that doesn't prove all the data arrived. "
+    what = head(_gone_words(gone)) + (f"CDI reports {named} finished, but that does not prove all the data arrived. "
              f"{'It is kept and holds its' if single else 'They are kept and hold their'} storage. "
              f"{then[0].upper()}{then[1:]}. Or an admin can remove {'it' if single else 'them'} under Import > Disk images")
     work = ref.get("cdi_cleanup")
@@ -1077,7 +1276,7 @@ def status(item):
             return CDI_CLEANUP.finish(item, kget, ksend, OPS.checkpoint)
         hold = CDI_CLEANUP.track(item, kget, OPS.checkpoint)
         if hold:
-            return hold
+            return _paused(ref, item, hold)
     if ref.get("cdi_cleanup"):
         dvs = [CDI_CLEANUP.RESOURCES.optional(kget, f"{CDI_API}/namespaces/{ns}/datavolumes/{d['dv']}") for d in ref["disks"]]
         if any(dv is None for dv in dvs):
@@ -1097,10 +1296,10 @@ def status(item):
         try:
             for index, disk in enumerate(ref["disks"]):
                 if disk.get("job"):
-                    return _fail(ref, "Copy setup was interrupted", item)
+                    return _fail(ref, "The copy setup was interrupted", item)
                 disk["job"], _ = _job(ref, disk, index, _token(ns, disk["dv"]), ca, item)
         except Exception:
-            return _fail(ref, "Could not start the disk copy", item)
+            return _fail(ref, "Homestead could not start the disk copy", item)
         ref["phase"] = "copy"
         return "running", 3, "Copying from " + ref["source"]
     if ref["phase"] == "copy":
@@ -1123,7 +1322,7 @@ def status(item):
                 log = _job_logs(ns, disk["job"])
                 reason = next((c.get("message") or c.get("reason") for c in st.get("conditions") or []
                                if c.get("type") == "Failed" and c.get("status") == "True"), "")
-                failed = failure_reason(log, reason or "the copy stopped; inspect its disk copy output")
+                failed = failure_reason(log, reason or "the copy stopped. Check its disk copy output")
                 break
             if st.get("succeeded"):
                 disk.update(pct=100, copied=True)
@@ -1147,11 +1346,21 @@ def status(item):
             if _waited(ref, "finish_since", FINISH_LIMIT):
                 return _stop_following(ref, item, phases)
             return "running", 96, "CDI is finishing the disk"
+        # A platform that cannot be read (just after a restart, the API not
+        # answering) says nothing about the VM: the round is asked again, as any
+        # failed read is (homestead_job_errors), and the disks wait (#1329).
         try:
-            prepared = IMP.prepare_vm(dict(ref["vm_cfg"]), platform() or {}, "")
+            found = platform() or {}
+        except ValueError as error:
+            raise RuntimeError(f"The cluster's platform could not be read, so the VM is not created yet ({error})") from None
+        try:
+            # An earlier try cut off part way (a restart) left a record of what it sent.
+            _after_cut_off(ref, item)
+            prepared = IMP.prepare_vm(dict(ref["vm_cfg"]), found, "")
             IMP._recheck_vm_creation(prepared)
+            ref["vm_writes"] = []
             try:
-                IMP.commit_vm(prepared, send=ksend)
+                IMP.commit_vm(prepared, send=_journalled(ref, item))
             except urllib.error.HTTPError as error:
                 # Refused: commit_vm removed what it made for the VM, and the
                 # next round would only make and remove it again. Anything else
@@ -1159,16 +1368,23 @@ def status(item):
                 if not KUBE.definite_refusal(error.code):
                     raise
                 error.close()
-                raise ValueError(f"Kubernetes refused it (HTTP {error.code})") from None
+                left = _left(ref)
+                raise ValueError(f"Kubernetes refused it (HTTP {error.code})"
+                                 + (f". {left} that this try created could not be removed, so "
+                                    f"{'it is' if ', ' not in left else 'they are'} kept" if left else "")) from None
         except ValueError as error:
+            ref.pop("vm_writes", None)
             # The disks are whole: keep them, and say how to finish by hand.
-            detail = (f"The disks arrived, but the VM could not be made: {error}. They are kept as "
-                      f"{', '.join(d['dv'] for d in ref['disks'])}; make the VM from them under Import")
+            disks = ", ".join(d["dv"] for d in ref["disks"])
+            detail = (f"{error} The disks are kept as {disks}." if isinstance(error, MayExist) else
+                      f"The disks arrived, but the VM could not be created: {error}. They are kept as "
+                      f"{disks}. Create the VM from them under Import.")
             if ref.get("cdi_cleanup"):
                 ref.update(phase="cleanup", cleanup_outcome="failed", cleanup_keep_disks=True, cleanup_detail=detail)
                 return CDI_CLEANUP.finish(item, kget, ksend, OPS.checkpoint)
             ref["phase"] = "failed"
             return "failed", 100, detail
+        ref.pop("vm_writes", None)
         ref["phase"] = "done"
         ref["detail"] = (f"{ref['name']} is ready, stopped: start it in Virtual machines. "
                          f"{ref.get('vm_name', ref['vm'])} on {ref['source']} is untouched")

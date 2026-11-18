@@ -208,15 +208,15 @@ def _orphan_rows(node, orphans, engines):
             else:
                 said.append(f"{kind or 'unknown'} {params.get(INSTANCE_NAME) or orphan['metadata']['name']}")
         fix = ("Check each in Longhorn before removing it. An instance record whose volume runs elsewhere and "
-               "is healthy can go; ")
-        fix += ("removing a replica-data record deletes an on-disk copy of the volume's data, which may be its "
+               "is healthy can be removed. ")
+        fix += ("Removing a replica-data record deletes an on-disk copy of the volume's data, which may be its "
                 "last copy, so remove one only once the volume is healthy on other hosts."
                 if data else "Homestead does not remove these.")
         count = len(other)
         rows.append(_row(
             f"other-orphans:{node}", "other-orphans",
             f"{count} other Longhorn orphan record{'s' if count != 1 else ''} on {node}: {_names(said)}",
-            f"Longhorn keeps what an orphan record names on {node} until the record is removed; an instance "
+            f"Longhorn keeps what an orphan record names on {node} until the record is removed. An instance "
             f"record can keep {node}'s instance-manager from stopping.",
             fix))
     if removing:
@@ -224,9 +224,9 @@ def _orphan_rows(node, orphans, engines):
         rows.append(_row(
             f"removing-orphans:{node}", "removing-orphans",
             f"{count} Longhorn orphan record{'s' if count != 1 else ''} on {node} being removed: {_names(removing)}",
-            f"Longhorn keeps a removed orphan record until it has cleaned up what the record names on {node}; "
-            f"until then an engine record's leftover process can still hold {node}'s instance-manager.",
-            "Longhorn is cleaning up; review the restart again in a minute. If a record stays, check Longhorn on "
+            f"Longhorn keeps a removed orphan record until it has cleaned up what the record names on {node}. "
+            f"Until then, an engine record's leftover process can still hold {node}'s instance-manager.",
+            "Longhorn is cleaning up. Review the restart again in a minute. If a record stays, check Longhorn on "
             f"{node} (its instance-manager may not be reachable)."))
     return rows
 
@@ -263,7 +263,7 @@ def _elsewhere_row(node, managers, engines, named):
         f"{_names(stale)}, which no longer run{'s' if len(stale) == 1 else ''} on {node}",
         f"Longhorn keeps {node}'s instance-manager, and its disruption budget at 0, while it lists engines, "
         "so the drain cannot evict it.",
-        "Longhorn normally records these as orphans within minutes; review the restart again then. "
+        "Longhorn normally records these as orphans within minutes. Review the restart again then. "
         "If they stay, check the instance-manager in Longhorn.")]
 
 
@@ -341,15 +341,15 @@ def _stuck_rows(node, pods, claims, attachments, now):
         if held:
             what += f" and still holds volume{'s' if len(held) != 1 else ''} {_names(held)} attached there"
         elif volume_of is None or attached is None:
-            what += "; its volumes couldn't be checked"
+            what += ", and its volumes could not be checked"
         finalizers = meta.get("finalizers") or []
         why = (f"Its phase is {phase}"
                + (f" and it waits on finalizer{'s' if len(finalizers) != 1 else ''} {_names(finalizers)}"
                   if finalizers else "")
                + f". While it exists its volumes stay attached to {node}, so their storage cannot leave the host.")
-        fix = ("Its containers have stopped, so force-deleting the pod is safe; if a volume stays attached "
+        fix = ("Its containers have stopped, so force-deleting the pod is safe. If a volume stays attached "
                "afterwards, the host still has it mounted." if phase in ("Succeeded", "Failed") else
-               "Find out why it does not stop (its events, the host's kubelet) before force-deleting it: a "
+               "Find out why it does not stop (its events, the host's kubelet) before force-deleting it. A "
                "force delete of a pod whose containers still run can leave two writers on one volume.")
         rows.append(_row(f"stuck-pod:{ns}/{name}", "stuck-pod", what, why, fix))
     return sorted(rows, key=lambda row: row["id"])
@@ -365,9 +365,9 @@ def for_host(node, now=None, read=None):
 def failed(error):
     """The one row for a check that failed as a whole: unread, never skipped."""
     return _row("unread:drain-blockers", "unread",
-                f"Homestead couldn't check what would keep this host from draining: {_reason(error)}",
+                f"Homestead could not check what would keep this host from draining: {_reason(error)}",
                 "What it would show was not checked, so something there may still hold this host.",
-                "Review the restart again; if this stays, check Homestead's access to the cluster.")
+                "Review the restart again. If this stays, check Homestead's access to the cluster.")
 
 
 # How long a pod has been stuck is said, not compared: the same pod a minute
@@ -409,9 +409,9 @@ def _for_host(node, now=None, read=None):
             rows += _unused_attachment_rows(node, pods, items("claims"), items("attachments"))
     for key in unread:
         rows.append(_row(
-            f"unread:{key}", "unread", f"Homestead couldn't check {UNREAD_WHAT[key]}: {_reason(got[key])}",
+            f"unread:{key}", "unread", f"Homestead could not check {UNREAD_WHAT[key]}: {_reason(got[key])}",
             "What it would show was not checked, so something there may still hold this host.",
-            "Review the restart again; if this stays, check Homestead's access to the cluster."))
+            "Review the restart again. If this stays, check Homestead's access to the cluster."))
     return rows
 
 
@@ -429,6 +429,18 @@ BUDGET_WAIT = 300
 # run elsewhere (and their orphan records) before the drain stops waiting:
 # an engine that just moved can be listed here for a moment.
 STALE_GRACE = 30
+# How often the drain reads Longhorn's orphans, instance-managers and engines
+# while it waits on an instance-manager: often enough for STALE_GRACE.
+ENGINES_EVERY = 10
+# Longhorn's setting for the orphan records it removes by itself; "instance"
+# among its values (separated by ";") covers engine-instance records.
+AUTO_DELETION = LH + "/settings/orphan-resource-auto-deletion"
+# How long Longhorn waits before it removes them (longhorn-manager
+# types/setting.go: SettingNameOrphanResourceAutoDeletionGracePeriod, an int
+# in seconds, default "300"); the drain waits that much longer, at most
+# GRACE_MOST.
+AUTO_DELETION_GRACE = AUTO_DELETION + "-grace-period"
+GRACE_DEFAULT, GRACE_MOST = 300, 1800
 
 PDB = "/apis/policy/v1/namespaces/{ns}/poddisruptionbudgets/{name}"
 # The cause Kubernetes gives an eviction a budget refuses
@@ -436,7 +448,27 @@ PDB = "/apis/policy/v1/namespaces/{ns}/poddisruptionbudgets/{name}"
 # createTooManyRequestsError, cause type policyv1.DisruptionBudgetCause).
 BUDGET_CAUSE = "DisruptionBudget"
 _BUDGET_NAMED = re.compile(r"^The disruption budget (\S+) (?:needs \d+ healthy pods|is still being processed)")
-UNREAD_WHY = "couldn't read why"
+UNREAD_WHY = "could not read why"
+# The condition the disruption controller sets when it cannot work a budget
+# out (pkg/controller/disruption/disruption.go failSafe; policy/v1
+# DisruptionAllowedCondition and SyncFailedReason).
+SYNC_CONDITION, SYNC_FAILED = "DisruptionAllowed", "SyncFailed"
+SYNC_SAID = 200     # characters of the controller's SyncFailed message a refusal quotes
+THROTTLED = "the API server asked Homestead to slow down"
+
+
+def _retry_after(error, status):
+    """The seconds a 429 asks to wait: its Retry-After header in seconds, else
+    the Status body's details.retryAfterSeconds; 0 for neither."""
+    for value in ((getattr(error, "headers", None) or {}).get("Retry-After"),
+                  ((status or {}).get("details") or {}).get("retryAfterSeconds")):
+        try:
+            seconds = int(str(value).strip())
+        except (TypeError, ValueError):
+            continue
+        if seconds > 0:
+            return seconds
+    return 0
 
 
 def refusal(error, pod, read=None):
@@ -447,15 +479,24 @@ def refusal(error, pod, read=None):
     change yet, or its status is behind an eviction just made (disruptedPods
     set, or currentHealthy above desiredHealthy with no disruption allowed),
     so waiting can let the eviction through. A body or
-    budget that can't be read is not passing, with why "couldn't read why"."""
+    budget that can't be read is not passing, with why "couldn't read why".
+    A budget Kubernetes cannot update (SyncFailed) is not passing either.
+    plain: the 429 is the API server's own Status with no budget cause, and
+    retry_after the seconds it asks to wait (0 when it names none)."""
     unknown = {"budget": None, "passing": False, "starting": 0, "expected": 0, "why": UNREAD_WHY}
     try:
         status = json.loads(error.read() or b"null")
         causes = ((status or {}).get("details") or {}).get("causes") or []
     except Exception:  # no body, not JSON, not a Status: why is unknown
         return unknown
-    named = [_BUDGET_NAMED.match(c.get("message") or "") for c in causes
-             if isinstance(c, dict) and c.get("reason") == BUDGET_CAUSE]
+    budget_causes = [c for c in causes if isinstance(c, dict) and c.get("reason") == BUDGET_CAUSE]
+    if isinstance(status, dict) and status.get("kind") == "Status" and not budget_causes:
+        # The API server's own 429 (such as API priority and fairness): no
+        # budget refused it, so the drain tries it again in its normal wait,
+        # after the time the answer asks for (Retry-After, else its body's
+        # retryAfterSeconds).
+        return {**unknown, "plain": True, "why": THROTTLED, "retry_after": _retry_after(error, status)}
+    named = [_BUDGET_NAMED.match(c.get("message") or "") for c in budget_causes]
     named = [m.group(1) for m in named if m]
     ns = (pod.get("metadata") or {}).get("namespace") or ""
     if not named or not ns:
@@ -471,9 +512,20 @@ def refusal(error, pod, read=None):
         # currentHealthy stays as it was until the budget controller resyncs.
         behind = bool(st.get("disruptedPods")) or (
             healthy > desired and int(st.get("disruptionsAllowed") or 0) == 0)
+        # The disruption controller could not work the budget out (its
+        # failSafe): its counts are the last ones written, so they promise
+        # nothing, and it allows no disruption until the cause is fixed.
+        failed_sync = next((c for c in st.get("conditions") or [] if isinstance(c, dict)
+                            and c.get("type") == SYNC_CONDITION and c.get("reason") == SYNC_FAILED), None)
     except Exception:
         return unknown
     budget = f"{ns}/{named[0]}"
+    if failed_sync:
+        # The controller's own error text, which can be long: the start of it.
+        said = str(failed_sync.get("message") or "no reason given")
+        said = said if len(said) <= SYNC_SAID else said[:SYNC_SAID] + "…"
+        return {"budget": budget, "passing": False, "starting": 0, "expected": expected,
+                "why": f"disruption budget {budget}, which allows no disruption because Kubernetes cannot update it: {said}"}
     starting = max(0, expected - healthy)
     if starting:
         why = (f"disruption budget {budget}, which has {healthy} of {expected} copies healthy and needs "
@@ -501,7 +553,12 @@ def engines_here(node, read=None):
     try:
         orphans, managers = got["orphans"] or [], got["instancemanagers"] or []
         engines = _engines_by_name(got["engines"] or [])
-        rows = [row for row in _orphan_rows(node, orphans, engines) if row["kind"] == "engine-orphans"]
+        # Only a record whose engine the instance-manager still lists holds
+        # it; one whose process has gone already holds nothing.
+        listed = {name for im in managers if (im.get("spec") or {}).get("nodeID") == node
+                  for name in (im.get("status") or {}).get("instanceEngines") or {}}
+        holding = [o for o in orphans if ((o.get("spec") or {}).get("parameters") or {}).get(INSTANCE_NAME) in listed]
+        rows = [row for row in _orphan_rows(node, holding, engines) if row["kind"] == "engine-orphans"]
         # Records being removed are Longhorn's to finish: not counted as what
         # nothing more will let go, and named when the drain times out.
         named = {r["engine"] for row in rows for r in row["records"]} | _removing_engines(node, orphans)
@@ -512,7 +569,28 @@ def engines_here(node, read=None):
     return len(live), rows
 
 
-GENERAL_ADVICE = "inspect Longhorn volumes, disruption budgets and pod events"
+def removes_instance_orphans(read=None):
+    """The seconds Longhorn waits before it removes engine-instance orphan
+    records by itself (orphan-resource-auto-deletion includes "instance"),
+    or None when it does not. Then the drain does not stop early on them and
+    waits that much longer: Longhorn lets the instance-manager go once they
+    are removed. A setting that cannot be read counts as off, as before; a
+    grace period that cannot be read is Longhorn's default, and at most
+    GRACE_MOST counts."""
+    try:
+        value = str(((read or kget)(AUTO_DELETION) or {}).get("value") or "")
+    except Exception:
+        return None
+    if "instance" not in [part.strip() for part in value.split(";")]:
+        return None
+    try:
+        grace = int(str(((read or kget)(AUTO_DELETION_GRACE) or {}).get("value")).strip())
+    except Exception:
+        grace = GRACE_DEFAULT
+    return min(max(grace, 0), GRACE_MOST)
+
+
+GENERAL_ADVICE = "Check the Longhorn volumes, disruption budgets and pod events"
 
 
 def say(node, rows):
@@ -522,9 +600,9 @@ def say(node, rows):
     found = [row["what"] for row in rows if row["kind"] != "unread"]
     unread = [row["what"] for row in rows if row["kind"] == "unread"]
     if found:
-        return f"what holds {node}: " + "; ".join(found + unread) + "; review the restart again for what to do"
+        return f"what holds {node}: " + "; ".join(found + unread) + ". Review the restart again to see what to do"
     if unread:
-        return "; ".join(unread) + "; " + GENERAL_ADVICE
+        return "; ".join(unread) + ". " + GENERAL_ADVICE
     return ""
 
 
@@ -574,16 +652,16 @@ def _remove_one(node, item, read, send):
     try:
         orphan = read(f"{ORPHANS}/{urllib.parse.quote(name, safe='')}")
     except urllib.error.HTTPError as error:
-        return "it is gone already" if error.code == 404 else f"it couldn't be read ({_reason(error)})"
+        return "it has already been removed" if error.code == 404 else f"it could not be read ({_reason(error)})"
     except Exception as error:
-        return f"it couldn't be read ({_reason(error)})"
+        return f"it could not be read ({_reason(error)})"
     meta, spec = orphan.get("metadata") or {}, orphan.get("spec") or {}
     if meta.get("uid") == item["uid"] and meta.get("deletionTimestamp"):
-        return "it is being removed already"
+        return "it is already being removed"
     if meta.get("uid") != item["uid"] or meta.get("resourceVersion") != item["resourceVersion"]:
-        return "it changed since the review; review the restart again"
+        return "it changed since the review, so review the restart again"
     if spec.get("orphanType") != ENGINE_INSTANCE:
-        return "it is not an engine-instance record; Homestead removes only those"
+        return "it is not an engine instance record, and Homestead removes only those"
     if spec.get("nodeID") != node:
         return f"it is not on {node}"
     engine_name = (spec.get("parameters") or {}).get(INSTANCE_NAME) or ""
@@ -592,7 +670,7 @@ def _remove_one(node, item, read, send):
     try:
         engine = read(f"{ENGINES}/{urllib.parse.quote(engine_name, safe='')}")
     except Exception as error:
-        return f"its engine {engine_name} couldn't be read ({_reason(error)})"
+        return f"its engine {engine_name} could not be read ({_reason(error)})"
     where = _engine_node(engine)
     if not where:
         return f"its engine {engine_name} is not running anywhere Homestead can see"
@@ -611,7 +689,7 @@ def _remove_one(node, item, read, send):
     except Exception as error:
         im = error
     if isinstance(im, Exception):
-        return f"its engine's instance-manager {manager} couldn't be read ({_reason(im)})"
+        return f"its engine's instance-manager {manager} could not be read ({_reason(im)})"
     if (im.get("spec") or {}).get("nodeID") == node:
         return f"its engine {engine_name} still runs in {node}'s instance-manager"
     try:
@@ -620,12 +698,12 @@ def _remove_one(node, item, read, send):
               "preconditions": {"uid": item["uid"], "resourceVersion": item["resourceVersion"]}})
     except urllib.error.HTTPError as error:
         if error.code == 404:
-            return "it is gone already"
+            return "it has already been removed"
         if error.code == 409:
-            return "it changed since the review; review the restart again"
+            return "it changed since the review, so review the restart again"
         return f"Kubernetes refused to remove it ({_reason(error)})"
     except Exception as error:
-        return f"it couldn't be removed ({_reason(error)})"
+        return f"it could not be removed ({_reason(error)})"
     return None
 
 

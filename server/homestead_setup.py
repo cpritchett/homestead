@@ -74,7 +74,8 @@ def stamp():
     shows at once through every other, whose cache would otherwise answer
     with the view from before it for half a minute."""
     try:
-        return os.stat(_path()).st_mtime_ns
+        with open(_path(), "rb") as handle:     # an open, not stat(): NFS answers stat() from its cache (#1320)
+            return os.fstat(handle.fileno()).st_mtime_ns
     except OSError:
         return 0
 
@@ -181,12 +182,15 @@ def https_check(url, fetch=None):
     except ValueError:
         body = None      # a login page, a parked domain, someone else's site
     if not isinstance(body, dict) or not body.get("ok"):
-        raise ValueError(f"{url} did not return a Homestead health response. If Cloudflare Access protects this address, open it in your browser, sign in and reopen the setup guide there.")
+        raise ValueError(f"{url} did not return a Homestead health response. If Cloudflare Access protects this address, open it in a browser, sign in, and open the setup guide there again.")
     note("https_url", url)
     return {"ok": True, "url": url, "at": int(time.time())}
 
 
 TUNNEL_IMAGES = ("cloudflare/cloudflared", "tailscale/tailscale")
+
+
+_probe_seen = [False]    # the last answer about the node probe, for a read that fails
 
 
 def welcome(role="admin"):
@@ -208,7 +212,13 @@ def welcome(role="admin"):
                             "vips": len(REG.registered())}
     except Exception as error:
         steps["address"] = {"done": False, "error": str(error)[:160]}
-    steps["probe"] = {"done": bool(PROBE.installed())}
+    there = PROBE.installed()
+    if there is None:
+        steps["probe"] = {"done": _probe_seen[0],
+                          "error": f"The node probe could not be checked ({PROBE.unread_why()}). {PROBE.WAY_OUT}"}
+    else:
+        _probe_seen[0] = bool(there)
+        steps["probe"] = {"done": _probe_seen[0]}
     try:
         steps["backups"] = {"done": bool(BACKUP_TARGET.backup_target().get("configured"))}
     except Exception:

@@ -27,6 +27,7 @@ import homestead_alerts as ALERTS
 import homestead_drain_blockers as BLOCKERS
 import homestead_history as HISTORY
 import homestead_kube as K
+import homestead_leader as LEADER
 import homestead_os_rollout as ROLLOUT
 import homestead_power as power
 import homestead_power_jobs as POWER_JOBS
@@ -104,7 +105,7 @@ class UnattendedRestartTests(FakeCluster):
         with mock.patch.object(BLOCKERS, "for_host", side_effect=KeyError("status")):
             with self.assertRaises(ValueError) as refused:
                 POWER_JOBS.rollout_reboot("node-a")
-        self.assertIn("couldn't check", str(refused.exception))
+        self.assertIn("could not check", str(refused.exception))
         self.assertEqual([], self.sent)
 
     def test_the_settings_accepting_an_only_copy_do_not_accept_a_blocker(self):
@@ -216,7 +217,11 @@ class ChosenHostsTests(Runs):
         ROLLOUT.start("asked-hosts", only=["node-a"], restart="never")
         done = self.run_it()
         self.assertEqual([], self.sent)
-        self.assertIn("needs a restart", done["results"][0]["note"])
+        self.assertEqual("Updates installed. It needs a restart, which this run does not do.",
+                         done["results"][0]["note"])
+        self.assertTrue(done["results"][0]["restart_needed"])
+        self.assertIn("needing a restart: node-a (this run does not restart hosts)", done["message"])
+        self.assertEqual(1, done["message"].count("node-a"), "the host is named once")
         self.assertEqual("when-needed", ROLLOUT.settings()["reboot"], "the setting is not touched")
 
     def test_this_runs_answer_can_restart_when_the_setting_says_never(self):
@@ -232,6 +237,46 @@ class ChosenHostsTests(Runs):
         self.run_it()
         self.assertEqual([], self.sent)
 
+    def test_a_host_with_nothing_to_install_that_needs_a_restart_is_not_called_up_to_date(self):
+        # #1319: with restarts off it was "up to date", and the summary left it out.
+        self.hosts.facts["node-b"] = host_facts([], reboot=True)
+        ROLLOUT.save_settings({"reboot": "never"})
+        ROLLOUT.start("asked-hosts", only=["node-b"])
+        done = self.run_it()
+        self.assertEqual([], self.sent)
+        row = done["results"][0]
+        self.assertEqual("Up to date. It needs a restart, which this run does not do.", row["note"])
+        self.assertTrue(row["restart_needed"])
+        self.assertIn("needing a restart: node-b (this run does not restart hosts)", done["message"])
+
+    def test_the_leaders_host_goes_last_whichever_replica_answers(self):
+        # #1319: the order followed the pod that answered, not the leader.
+        self.kube.add(pod("homestead-0", ns=LEADER.NS, node="node-a", phase="Running", claim="homestead-data"))
+        self.kube.add(pod("homestead-1", ns=LEADER.NS, node="node-c", phase="Running", claim="homestead-data"))
+        keep_bound(self, LEADER)
+        LEADER.bind(K.kget, K.ksend, LEADER.NS)
+        self.addCleanup(LEADER._state.update, dict(LEADER._state))
+        LEADER._state.update(leader=False, holder="homestead-1")   # this replica, on node-a, does not lead
+        self.own = "node-a"
+        self.bind()
+        mock.patch.object(ROLLOUT, "own_node", LEADER.leader_node).start()
+        self.addCleanup(mock.patch.stopall)
+        self.assertEqual(["node-a", "node-b", "node-c"], ROLLOUT.start("asked-hosts", only=["node-a", "node-b", "node-c"])["nodes"])
+        self.assertEqual([False, False, True], [h["homestead_here"] for h in ROLLOUT.preview(["node-a", "node-b", "node-c"])["hosts"]])
+
+    def test_with_no_leader_known_no_host_is_called_homesteads(self):
+        keep_bound(self, LEADER)
+        LEADER.bind(K.kget, K.ksend, LEADER.NS)
+        self.addCleanup(LEADER._state.update, dict(LEADER._state))
+        LEADER._state.update(leader=False, holder="")
+        self.assertEqual("", LEADER.leader_node())
+
+    def test_server_binds_the_leaders_host(self):
+        import ast
+        tree = ast.parse((Path(server.__file__)).read_text())
+        call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "OS_ROLLOUT.bind")
+        self.assertEqual("LEADER.leader_node", ast.unparse(call.args[6]))
+
     def test_only_the_two_answers_are_taken(self):
         with self.assertRaises(ValueError):
             ROLLOUT.start("asked-hosts", only=["node-a"], restart="always")
@@ -240,7 +285,7 @@ class ChosenHostsTests(Runs):
         ROLLOUT.start("asked-hosts", only=["node-b"])
         with self.assertRaises(ValueError) as refused:
             ROLLOUT.start()
-        self.assertIn("An OS update is running", str(refused.exception))
+        self.assertIn("An OS update is already running", str(refused.exception))
         self.run_it()
         with self.assertRaises(ValueError) as refused:
             ROLLOUT.stop()
@@ -322,11 +367,13 @@ class NoJobNoRunTests(Runs):
         self.job("disk-allocation", "node-b")
 
     def test_a_run_whose_job_is_refused_does_not_start(self):
-        for start in (lambda: ROLLOUT.start(), lambda: ROLLOUT.start("asked-hosts", only=["node-c"])):
+        # Every host is refused up front for the busy host (#1333); node-c alone reaches the job's own refusal.
+        for start, words in ((lambda: ROLLOUT.start(), "node-b has a job running"),
+                             (lambda: ROLLOUT.start("asked-hosts", only=["node-c"]), "Finish disk preparation")):
             self.refusing_job()
             with self.assertRaises(ValueError) as refused:
                 start()
-            self.assertIn("Finish disk preparation", str(refused.exception))
+            self.assertIn(words, str(refused.exception))
             self.assertEqual({}, ROLLOUT._load().get("rollout") or {})
             self.assertIsNone(ROLLOUT.tick(now=1000), "nothing moves")
             self.assertEqual([], self.hosts.began)
@@ -507,7 +554,7 @@ class PreviewTests(Runs):
     def test_a_run_going_blocks_it(self):
         ROLLOUT.start("asked-hosts", only=["node-c"])
         answer = self.preview("node-b")
-        self.assertIn("An OS update is running", answer["blocked"])
+        self.assertIn("An OS update is already running", answer["blocked"])
         with self.assertRaises(ValueError):
             self.post(nodes=["node-b"], review_token=answer["review_token"])
         self.assertEqual(["node-c"], ROLLOUT._load()["rollout"]["nodes"])
@@ -614,9 +661,22 @@ class PreviewTests(Runs):
         answer = self.post(restart="never")
         self.assertEqual("never", answer["rollout"]["restart"])
 
-    def test_every_host_now_still_starts_past_a_job_on_a_host(self):
-        # Refusing busy hosts is for the chosen hosts; the gap for the rest is listed.
+    def test_every_host_now_refuses_a_host_with_a_job_running(self):
         self.job("smart-test", "node-b")
+        with self.assertRaises(ValueError) as refused:
+            ROLLOUT.start("asked")
+        self.assertIn("node-b has a job running", str(refused.exception))
+        self.assertEqual({}, ROLLOUT._load().get("rollout") or {})
+        self.assertEqual(self.preview("node-b")["blocked"], str(refused.exception), "the review and the refusal say the same")
+
+    def test_every_host_now_refuses_while_containers_are_being_rebalanced(self):
+        self.job("container-rebalance")
+        with self.assertRaises(ValueError) as refused:
+            ROLLOUT.start("asked")
+        self.assertIn("rebalanced", str(refused.exception))
+
+    def test_every_host_now_starts_when_no_job_is_in_the_way(self):
+        self.job("smart-test", "node-b", status="succeeded")
         self.assertEqual(3, len(self.post()["rollout"]["nodes"]))
 
 
@@ -827,7 +887,7 @@ class ClearsByItselfTests(Runs):
 
     def test_a_drain_check_read_that_keeps_failing_waits_then_refuses_naming_it(self):
         self.kube.fail(BLOCKERS.ORPHANS, 503, times=100000)
-        self.assert_waits_then_refuses("couldn't check")
+        self.assert_waits_then_refuses("could not check")
 
     def test_a_drain_check_read_that_recovers_restarts_the_host(self):
         self.kube.fail(BLOCKERS.ORPHANS, 500, times=100000)
@@ -972,6 +1032,19 @@ class WindowSkippedTests(Runs):
         self.assertEqual("schedule", self.rollout()["reason"])
         self.assertEqual("", self.line())
 
+    def test_a_window_with_a_job_on_a_host_is_skipped_and_tried_again(self):
+        """_in_the_way does not know a host's own job (a smart test): start() refuses it."""
+        ROLLOUT.OPS._write([])
+        self.job("smart-test", "node-b")
+        ROLLOUT.tick(now=SUNDAY)
+        self.assertEqual({}, self.rollout(), "not started")
+        self.assertIn("node-b has a job running", self.line())
+        self.assertEqual([], self.hosts.holds)
+        ROLLOUT.OPS._write([])
+        ROLLOUT.tick(now=SUNDAY + ROLLOUT.WINDOW_RETRY)
+        self.assertEqual("schedule", self.rollout()["reason"], "tried again, and runs")
+        self.assertEqual("", self.line())
+
     def test_the_line_names_whichever_job_is_in_the_way_now(self):
         ROLLOUT.tick(now=SUNDAY)
         ROLLOUT.OPS._write([])
@@ -1016,7 +1089,7 @@ class WindowSkippedTests(Runs):
     def test_asking_for_a_run_still_refuses_with_the_reason(self):
         with self.assertRaises(ValueError) as refused:
             ROLLOUT.ROUTES[("POST", "/api/os-updates/start")][1](types.SimpleNamespace(query={}, body={}))
-        self.assertIn("Finish disk preparation", str(refused.exception))
+        self.assertIn("node-b has a job running", str(refused.exception))
         self.assertEqual([], self.alerts(), "someone is looking at this one")
 
     def test_a_run_going_when_the_window_opens_is_no_skip(self):
@@ -1191,7 +1264,7 @@ class StopDuringAWaitTests(Waiting):
         row = ended["results"][0]
         self.assertEqual("node-a", row["node"])
         self.assertTrue(row["restart_needed"], "its row offers Restart…")
-        self.assertIn("Stopped while waiting", row["note"])
+        self.assertIn("It stopped while waiting", row["note"])
         self.assertIn("needing a restart: node-a", ended["message"])
         self.assertIn("node-a", self.hosts.began, "it stays installed")
         return ended
@@ -1294,7 +1367,7 @@ class StopDuringAWaitTests(Waiting):
         ROLLOUT.power_job = lambda name, since: "op-adopted"
         ROLLOUT.stop()
         ROLLOUT.tick(now=1020)
-        self.assertNotIn("Stopped while waiting", str(ROLLOUT._load()["rollout"]["results"]))
+        self.assertNotIn("It stopped while waiting", str(ROLLOUT._load()["rollout"]["results"]))
 
 
 class StopDuringAWaitInMaintenanceTests(Waiting):
@@ -1316,7 +1389,7 @@ class StopDuringAWaitInMaintenanceTests(Waiting):
         ROLLOUT.tick(now=1020)
         ended = ROLLOUT._load()["rollout"]
         self.assertEqual("stopped", ended["status"], ended["message"])
-        self.assertIn("Stopped while waiting", ended["results"][0]["note"])
+        self.assertIn("It stopped while waiting", ended["results"][0]["note"])
         self.assertEqual([], self.sent)
         self.assertNotIn(("node-a", False), self.cordons, "the maintenance's cordon stays")
 
@@ -1580,7 +1653,7 @@ class StopSaysWhatHappensTests(Waiting):
         self.waiting()
         said = self.stop_route()
         self.assertIn("node-a", said)
-        self.assertIn("will not restart", said)
+        self.assertIn("does not restart", said)
         self.assertNotIn("once the host being updated is done", said)
 
     def test_stopping_with_no_wait_says_what_it_did(self):
