@@ -85,6 +85,9 @@ class Cluster:
     def change_deployment(self, change):
         found = self.kube.object(DEPLOYMENT)
         change(found)
+        # Kube.add preserves an object's resourceVersion when one is supplied.
+        # A real Deployment update receives a new version from the API server.
+        found["metadata"].pop("resourceVersion", None)
         self.kube.add(found)
 
 
