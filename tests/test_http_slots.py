@@ -50,6 +50,21 @@ class Handler(http.LimitedHandler):
 
 
 class SlotTests(unittest.TestCase):
+    def test_forwarded_console_reserves_a_distinct_target_slot(self):
+        handler = mock.Mock()
+        handler.headers = {"Upgrade": "websocket"}
+        handler.user = "ada"
+        handler.path = "/api/console?ns=lab&pod=worker&container=main"
+        handler._take_console.return_value = False
+        self.assertFalse(http.reserve_fleet_console(handler, "remote-a", "/api/console"))
+        handler._take_console.assert_called_once_with(
+            "ada", ("fleet", "remote-a", "/api/console",
+                    (("ns", "lab"), ("pod", "worker"), ("container", "main"))))
+        handler._take_console.reset_mock()
+        handler.headers = {}
+        self.assertTrue(http.reserve_fleet_console(handler, "remote-a", "/api/console"))
+        handler._take_console.assert_not_called()
+
     def serve(self, **limits):
         Handler.release = threading.Event()
         Handler.console_release = threading.Event()

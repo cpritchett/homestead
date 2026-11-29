@@ -1509,13 +1509,7 @@ class H(HTTP.LimitedHandler):
             return
         who = self._who()
         cookies = [value for name, value in self._extra_headers if name == "Set-Cookie"]
-        if (self.headers.get("Upgrade") or "").lower() == "websocket":
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            fields = {"/api/console": ("ns", "pod", "container"),
-                      "/api/node/shell": ("node",), "/api/vm/console": ("ns", "vm")}.get(path, ())
-            identity = tuple((name, (query.get(name) or [""])[0]) for name in fields)
-            if not self._take_console(self.user, ("fleet", target, path, identity)):
-                return
+        if not HTTP.reserve_fleet_console(self, target, path): return
         try:
             FLEET.forward(self, target, self._raw_body(), who["user"] if who else "",
                           who["role"] if who else "", cookies)

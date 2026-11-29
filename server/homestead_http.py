@@ -12,6 +12,7 @@ import socket
 import re
 import threading
 import time
+import urllib.parse
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -27,6 +28,22 @@ MAX_CONSOLES_PER_SOURCE = 4
 MAX_CONSOLES_PER_TARGET = 2
 REFUSED = (b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\n"
            b"Connection: close\r\n\r\n")
+
+
+def fleet_console_target(target, path, url):
+    """Keep each forwarded console's quota scoped to its requested resource."""
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    fields = {"/api/console": ("ns", "pod", "container"),
+              "/api/node/shell": ("node",), "/api/vm/console": ("ns", "vm")}.get(path, ())
+    identity = tuple((name, (query.get(name) or [""])[0]) for name in fields)
+    return ("fleet", target, path, identity)
+
+
+def reserve_fleet_console(handler, target, path):
+    """Reserve a console slot before forwarding an upgraded connection."""
+    if (handler.headers.get("Upgrade") or "").lower() != "websocket":
+        return True
+    return handler._take_console(handler.user, fleet_console_target(target, path, handler.path))
 
 
 class _Deadlines:
