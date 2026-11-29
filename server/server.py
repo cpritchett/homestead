@@ -160,8 +160,7 @@ MOVED.update(dict.fromkeys(("cleanup_restores", "ensure_claim", "storage_helper_
 STORAGE_ROUTES.bind_routes(_late(*STORAGE_ROUTES.ROUTE_NEEDS), **{name: globals()[name] for name in STORAGE_ROUTES.VALUES})
 import homestead_vm_server as VM_ROUTES
 from homestead_vm_server import (
-    _remove_cluster_vm, _vm_image_disks, _vmstore_loop, api_vm_power, create_vm_with_address,
-    set_vm_logos, vm_create_options, vm_default_class,
+    _vm_image_disks, _vmstore_loop, api_vm_power, set_vm_logos, vm_create_options, vm_default_class,
 )
 MOVED.update(dict.fromkeys(("prepare_lan", "vm_address_problem", "vm_default_class"), VM_ROUTES))
 VM_ROUTES.bind_routes(_late(*VM_ROUTES.ROUTE_NEEDS), **{name: globals()[name] for name in VM_ROUTES.VALUES})
@@ -514,7 +513,7 @@ PULLWATCH.bind(kget, ksend, raw_get, lambda image, arch: UPDATE_REGISTRY.image_l
 
 
 UPDATES.pull_progress = _pull_progress
-K3SC.bind(kget, lambda cfg: create_vm_with_address(cfg), lambda ip: VM_ROUTES.vm_address_problem(ip), _remove_cluster_vm)
+K3SC.bind(kget, lambda ip: VM_ROUTES.vm_address_problem(ip))
 
 
 MOVE_ENGINE.after_finish = cleanup_restores
@@ -1148,9 +1147,9 @@ class H(HTTP.LimitedHandler):
         if not any(k.lower() == "cache-control" for k, _ in (self._extra_headers or [])):
             self.send_header("Cache-Control", "no-store")
         self._security_headers()
-        # Which Homestead answered: a page left open across an update of
-        # Homestead itself sees it and offers to reload (auth.js).
-        self.send_header("X-Homestead-Version", HOMESTEAD_VERSION)
+        # Which Homestead answered (a build that is not a release: its files' name): a page
+        # left open across an update of Homestead itself sees it and offers to reload (auth.js).
+        self.send_header("X-Homestead-Version", STATIC.header_version(HOMESTEAD_VERSION, WEBROOT))
         for k, v in (self._extra_headers or []):
             self.send_header(k, v)
         self.end_headers()
@@ -1592,14 +1591,14 @@ class H(HTTP.LimitedHandler):
         except PermissionError as e:
             return self._send(403, {"error": str(e)})
         except ValueError as e:
-            return self._send(400, {"error": str(e)})
+            return self._send(400, {"error": getattr(e, "whole", str(e))})
         except AUTH.StoreUnavailable as e:
             # Not an empty account store: the cluster did not answer.
             return self._send(503, {"error": str(e), "cause": getattr(e, "cause", ""), "unavailable": True})
         except urllib.error.HTTPError as e:
             return self._send(e.code, {"error": API_ERRORS.message(e, 500)})
         except Exception as e:
-            return self._send(500, {"error": str(e)})
+            return self._send(500, {"error": getattr(e, "whole", str(e))})
 
     @REQUEST_SCOPE.unbinds_after(self_data_request)
     def do_POST(self):
@@ -1631,14 +1630,14 @@ class H(HTTP.LimitedHandler):
         except PermissionError as e:
             return self._send(403, {"error": str(e)})
         except ValueError as e:
-            return self._send(400, {"error": str(e)})
+            return self._send(400, {"error": getattr(e, "whole", str(e))})
         except AUTH.StoreUnavailable as e:
             # Not an empty account store: the cluster did not answer.
             return self._send(503, {"error": str(e), "cause": getattr(e, "cause", ""), "unavailable": True})
         except urllib.error.HTTPError as e:
             return self._send(e.code, {"error": API_ERRORS.message(e)})
         except Exception as e:
-            return self._send(500, {"error": str(e)})
+            return self._send(500, {"error": getattr(e, "whole", str(e))})
 
     @REQUEST_SCOPE.unbinds_after(self_data_request)
     def do_DELETE(self):
@@ -1656,11 +1655,11 @@ class H(HTTP.LimitedHandler):
             # Not an empty account store: the cluster did not answer.
             return self._send(503, {"error": str(e), "cause": getattr(e, "cause", ""), "unavailable": True})
         except ValueError as e:
-            return self._send(400, {"error": str(e)})
+            return self._send(400, {"error": getattr(e, "whole", str(e))})
         except urllib.error.HTTPError as e:
             return self._send(e.code, {"error": API_ERRORS.message(e, 500)})
         except Exception as e:
-            return self._send(500, {"error": str(e)})
+            return self._send(500, {"error": getattr(e, "whole", str(e))})
 
 
 def start_background_tasks():

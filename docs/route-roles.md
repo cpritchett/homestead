@@ -427,6 +427,7 @@ Also public, and not listed one by one: every path `needs_no_session` in `server
 | GET | `/api/node/hardware` | admin |  | homestead_route_policy |
 | POST | `/api/node/hardware` | admin |  | homestead_nodes |
 | GET | `/api/node/impact` | viewer |  | homestead_nodes |
+| POST | `/api/node/kernel/boot-validated` | admin |  | homestead_kernel_hold |
 | GET | `/api/node/maintenance` | viewer |  | homestead_host_maintenance |
 | POST | `/api/node/maintenance/end` | admin |  | homestead_host_maintenance |
 | POST | `/api/node/maintenance/extend` | admin |  | homestead_host_maintenance |
@@ -488,6 +489,8 @@ Also public, and not listed one by one: every path `needs_no_session` in `server
 | POST | `/api/operations/storage-recovery/preview` | admin |  | homestead_operations |
 | GET | `/api/operations/vm-recovery/preview` | admin |  | homestead_route_policy |
 | POST | `/api/operations/vm-recovery/preview` | admin |  | homestead_operations |
+| POST | `/api/operations/vm-recovery/removal-preview` | admin |  | homestead_operations |
+| POST | `/api/operations/vm-recovery/remove` | admin |  | homestead_operations |
 | GET | `/api/operations/vm-recovery/resolve` | admin |  | homestead_route_policy |
 | POST | `/api/operations/vm-recovery/resolve` | admin |  | homestead_operations |
 | GET | `/api/os-updates` | viewer |  | homestead_os_rollout |
@@ -646,6 +649,8 @@ Also public, and not listed one by one: every path `needs_no_session` in `server
 | POST | `/api/timeline/seen` | viewer |  | homestead_timeline |
 | GET | `/api/timeline/summary` | viewer |  | homestead_timeline_summary |
 | POST | `/api/timeline/summary` | viewer |  | homestead_timeline_summary |
+| GET | `/api/updates/validated` | viewer |  | homestead_validated |
+| POST | `/api/updates/validated/settings` | admin |  | homestead_validated |
 | GET | `/api/uptime` | viewer |  | homestead_uptime |
 | POST | `/api/uptime/setting` | operator |  | homestead_uptime |
 | DELETE | `/api/v1/*` | operator | yes | homestead_api_v1 |
@@ -882,6 +887,7 @@ Needs is the role the tool's scope stands for. A destructive tool waits for a pe
 | `rollback_container_image` | operator | containers:manage | change |  |
 | `run_backup_job` | operator | storage:manage | change |  |
 | `run_container_command` | operator | containers:manage | destructive | admin |
+| `run_restore_test` | operator | storage:manage | destructive | admin |
 | `run_schedule` | operator | containers:manage | change |  |
 | `save_backup_group` | operator | storage:manage | change |  |
 | `save_backup_job` | operator | storage:manage | change |  |

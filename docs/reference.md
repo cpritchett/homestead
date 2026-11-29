@@ -474,11 +474,19 @@ that node holds (per Service, the shared `kube-vip.io/leaseName` lease, or
 its Services carry it in `status.loadBalancer.ingress`, which kube-proxy builds
 its rules from. States: working, not reachable (announced, not carried), no
 node answers (endpoints ready, not announced), nothing running, port taken
-(ServiceLB). kube-vip 1.2.3 can announce a shared address without recording
-it; the leader checks every 30 seconds and patches the missing status where a
-live lease shows a node answering, logs it, and shows it on the page. An
-address still unreachable after a minute raises an alert. Node cards and the
-Architecture view show the same placement.
+(ServiceLB). On k3s 1.26.2 and later, where ServiceLB runs beside kube-vip
+(and on RKE2 with ServiceLB on), ServiceLB empties the status of the kube-vip
+Services too, although they carry kube-vip's `loadBalancerClass`: on every
+change to a Service's EndpointSlices (a pod restart, a rollout) and on every
+resync, every 10 hours, each time with an `UnAvailableLoadBalancer` event.
+kube-vip (read up to 1.2.4) writes a Service's status only when it takes the
+Service or wins its lease, so it does not write it back. The leader looks every
+5 seconds, with a full pass every 30, and writes the missing status back where
+a live lease shows a node answering, logs it, and shows it on the page.
+Meanwhile new connections to some ports of the address can fail: about 2
+seconds, measured at one resync. An address still unreachable after five
+minutes raises an alert. Node cards and the Architecture view show the same
+placement.
 
 **Expose workload** creates either a cluster-only Service or a LAN-facing
 LoadBalancer Service. Automatic allocation chooses an unused IPv4 address from
@@ -1208,7 +1216,7 @@ have yet. Grant it once, wherever you use `kubectl` (a Rancher
 **Kubectl Shell** will do):
 
 ```bash
-kubectl apply -f https://raw.githubusercontent.com/homestead-lab/homestead/v2.8.335-dev.16/deploy/rbac.yaml
+kubectl apply -f https://raw.githubusercontent.com/homestead-lab/homestead/v2.9.1-dev.6/deploy/rbac.yaml
 ```
 
 `deploy/rbac.yaml` holds only the permissions - the ServiceAccount, roles and
@@ -1219,7 +1227,7 @@ it cannot update its role.
 Command-line deployment is also available:
 
 ```bash
-TAG=2.8.335-dev.16 HOST=rancher@your-harvester-node ./scripts/deploy.sh
+TAG=2.9.1-dev.6 HOST=rancher@your-harvester-node ./scripts/deploy.sh
 ```
 
 ## Image update behaviour
@@ -1980,11 +1988,13 @@ menu - usually its web UI - and its card links to that one first.
 
 ## When a node fails
 
-Each container chooses what happens when its node stops answering: move to
-another node after about 15 seconds (new containers' default), wait for its
-node to come back (for hardware-bound apps), or Kubernetes' five-minute
-default. **If a node fails** on Containers sets every container in one list;
-each editor has it under *Placement*. The choice is the pod's tolerations
+Each container chooses what happens when its host stops answering: move to
+another host 15 seconds (new containers' default) or 90 seconds after
+Kubernetes marks the host not ready, which takes about a minute; wait for its
+host to come back (for hardware-bound apps); or Kubernetes' default, five
+minutes after that mark. A time set outside Homestead is shown and kept.
+**If a host fails** on Containers sets every container in one list; each
+editor has it under *Placement*. The choice is the pod's tolerations
 for the unreachable and not-ready taints, so it shows for containers made
 elsewhere too. A moved container's single-host volume follows it only if Longhorn releases
 it from the failed host: its *Pod Deletion Policy When Node is Down* set to
@@ -2326,10 +2336,10 @@ docs/wiki/                    the wiki's pages, published by .github/workflows/w
 
 Every `vMAJOR.MINOR.PATCH` tag runs the full test suite and publishes an
 `amd64`/`arm64` image to GitHub Container Registry with SBOM and provenance.
-For a release such as `v2.8.335-dev.16`, the workflow publishes:
+For a release such as `v2.9.1-dev.6`, the workflow publishes:
 
 ```text
-ghcr.io/homestead-lab/homestead:2.8.335-dev.16
+ghcr.io/homestead-lab/homestead:2.9.1-dev.6
 ghcr.io/homestead-lab/homestead:2.8
 ghcr.io/homestead-lab/homestead:2
 ghcr.io/homestead-lab/homestead:latest
@@ -2340,8 +2350,8 @@ The workflow authenticates with its short-lived `GITHUB_TOKEN`; no registry
 password is stored in the repository. Create and publish a release with:
 
 ```bash
-git tag v2.8.335-dev.16
-git push origin v2.8.335-dev.16
+git tag v2.9.1-dev.6
+git push origin v2.9.1-dev.6
 ```
 
 The official Homestead package is public and can be pulled without registry credentials.

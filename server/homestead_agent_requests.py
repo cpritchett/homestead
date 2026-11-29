@@ -126,6 +126,21 @@ def pending_count():
         return sum(1 for r in _settle(_load(), time.time()).values() if r["status"] == "pending")
 
 
+_PLAIN_NAME = re.compile(r"[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?")
+
+
+def _app(args):
+    """Which app a request is about, from plain names in its arguments
+    (namespace/name, or inside settings); "" when it names none."""
+    plain = lambda v: isinstance(v, str) and _PLAIN_NAME.fullmatch(v)
+    for where in (args, args.get("settings")):
+        if isinstance(where, dict):
+            name, ns = where.get("name"), where.get("namespace") or ""
+            if plain(name) and (ns == "" or plain(ns)):
+                return f"{ns}/{name}" if ns else name
+    return ""
+
+
 def listing(role):
     """Waiting first, then the latest ended, for the bell and the page."""
     with _lock:
@@ -133,13 +148,18 @@ def listing(role):
     ordered = sorted(rows.values(), key=lambda r: (r["status"] != "pending", -r["created"]))
     def visible(row):
         details = public(row, full=True)
+        can_decide = AUTH.allows(role, row["role"])
         # A reviewed command may read credentials that ordinary log viewers
         # cannot access. Only its requesting key and administrators get that
         # output or the exact arguments, not everyone viewing the requests page.
-        if row.get("tool") == "run_container_command" and not AUTH.allows(role, "admin"):
+        # Any other request's settings, plan and result go only to the people
+        # who can decide it; the rest see that it exists and what it is about.
+        if not can_decide or (row.get("tool") == "run_container_command" and not AUTH.allows(role, "admin")):
             for field in ("summary", "args", "result"):
                 details.pop(field, None)
-        return {**details, "can_decide": AUTH.allows(role, row["role"])}
+        if not can_decide:
+            details.update(app=_app(row.get("args") or {}), details_hidden=True)
+        return {**details, "can_decide": can_decide}
     return {"requests": [visible(r) for r in ordered[:100]],
             "pending": sum(1 for r in rows.values() if r["status"] == "pending")}
 
@@ -196,14 +216,18 @@ def deny(rid, user, role):
     return public(_end(rid, detail=f"Denied by {FLEET.words(user)}"))
 
 
-def approve(rid, user, role):
-    """Plan it again as user; run it only if that plan is the one reviewed."""
+def approve(rid, user, role, unattended=False):
+    """Plan it again as user; run it only if that plan is the one reviewed.
+    unattended: approved by its key's own setting, as the key's maker, the
+    moment it was filed (homestead_mcp.call_tool); the record says so."""
     row = _take(rid, user, role, "running")
     tool = TOOLS.BY_NAME.get(row["tool"])
     # In a form no account can have (a username cannot contain ':'). A key's
     # name may hold ':', written as the look-alike '\u2236' so the name ends at the next ':'.
+    # summary: what the person was shown, for a run that must still match it (edit_container's stored values).
     ctx = {"user": f"approving:{str(row['key'].get('name')).replace(':', chr(0x2236))}:{user}", "role": role, "fresh": True,
-           "auth": {"name": user, "kind": "session", "expires": None, "scopes": [s for s in ("read",)]}}
+           "auth": {"name": user, "kind": "session", "expires": None, "scopes": [s for s in ("read",)]},
+           "summary": row.get("summary") or {}}
     try:
         if tool is None:
             raise TOOLS.ToolError("this Homestead no longer has that tool")
@@ -220,9 +244,13 @@ def approve(rid, user, role):
                      addr=row.get("addr", ""), approved_by=user)
         return public(_end(rid, status="failed", detail=str(error)[:400]))
     clipped, _ = TOOLS.clip(result)
-    AUDIT.record(row["key"], "mcp", row["tool"], row["args"], "approved", detail=f"approved by {FLEET.words(user)}",
-                 addr=row.get("addr", ""), approved_by=user)
-    return public(_end(rid, status="done", result=clipped, detail=f"Approved by {FLEET.words(user)}"))
+    # Which stored values an approved edit deleted: names only, as the save answers them.
+    deleted = result.get("secret_removed") if isinstance(result, dict) else None
+    who = (f"run without approval: the key acts for {FLEET.words(user)}" if unattended
+           else f"approved by {FLEET.words(user)}")
+    AUDIT.record(row["key"], "mcp", row["tool"], row["args"], "approved", addr=row.get("addr", ""), approved_by=user,
+                 detail=who + (f"; deleted stored values: {', '.join(map(str, deleted))}" if deleted else ""))
+    return public(_end(rid, status="done", result=clipped, detail=who[0].upper() + who[1:]))
 
 
 def alert_facts():

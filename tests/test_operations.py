@@ -348,7 +348,8 @@ class OperationTests(unittest.TestCase):
         volume["status"].update(state="attached", robustness="healthy")
         self.assertEqual(("succeeded", 100), operations._volume_restore(item)[:2])
         volume["status"]["robustness"] = "degraded"
-        self.assertEqual(("running", 96), operations._volume_restore(item)[:2])
+        self.assertEqual(("succeeded", 100), operations._volume_restore(item)[:2],
+                         "Longhorn finished restoring this backup: a missing copy is Longhorn's to add")
         item["ref"]["backup"] = "another-backup"
         self.assertEqual(("running", 20), operations._volume_restore(item)[:2])
         item["ref"]["backup"] = "backup-123"
@@ -368,11 +369,115 @@ class OperationTests(unittest.TestCase):
             "spec": {"csi": {"volumeHandle": "lh-restored"}}}
         self.objects[
             "/apis/longhorn.io/v1beta2/namespaces/longhorn-system/volumes/lh-restored"
-        ] = {"status": {"conditions": [{"type": "Scheduled", "status": "False",
-                                          "message": "insufficient storage"}]}}
+        ] = {"status": {"restoreInitiated": True, "restoreRequired": True,   # as Longhorn sets them first
+                        "conditions": [{"type": "Scheduled", "status": "False",
+                                        "message": "insufficient storage"}]}}
+        self.objects["/apis/longhorn.io/v1beta2/namespaces/longhorn-system/engines"
+                     "?labelSelector=longhornvolume%3Dlh-restored"] = {"items": []}
+        self.objects["/apis/longhorn.io/v1beta2/namespaces/longhorn-system/replicas"
+                     "?labelSelector=longhornvolume%3Dlh-restored"] = {"items": [
+                         {"spec": {"nodeID": "", "healthyAt": "", "failedAt": ""}, "status": {"currentState": "stopped"}}]}
         failed = operations.list_operations()[0]
         self.assertEqual("failed", failed["status"])
         self.assertIn("insufficient storage", failed["message"])
+
+    def degraded_restore(self):
+        """A restore Longhorn could place on one copy of two (Scheduled=False)."""
+        self.objects["/api/v1/namespaces/lab/persistentvolumeclaims/restored-data"] = {
+            "spec": {"volumeName": "pv-restored"}, "status": {"phase": "Bound"}}
+        self.objects["/api/v1/persistentvolumes/pv-restored"] = {
+            "spec": {"csi": {"volumeHandle": "lh-restored"}}}
+        volume = {"spec": {"numberOfReplicas": 2,
+                           "fromBackup": "s3://example-backups@region/?backup=backup-123&volume=source"},
+                  "status": {"state": "attached", "robustness": "degraded", "restoreInitiated": True,
+                             "restoreRequired": True,
+                             "conditions": [{"type": "Scheduled", "status": "False",
+                                             "message": "insufficient storage on node-b"}]}}
+        self.objects["/apis/longhorn.io/v1beta2/namespaces/longhorn-system/volumes/lh-restored"] = volume
+        engine = {"lastRestoredBackup": "", "restoreStatus": {"replica-a": {
+            "isRestoring": True, "progress": 45, "state": "in_progress", "error": ""}}}
+        self.objects["/apis/longhorn.io/v1beta2/namespaces/longhorn-system/engines"
+                     "?labelSelector=longhornvolume%3Dlh-restored"] = {"items": [{"status": engine}]}
+        self.objects["/apis/longhorn.io/v1beta2/namespaces/longhorn-system/replicas"
+                     "?labelSelector=longhornvolume%3Dlh-restored"] = {"items": [
+                         {"spec": {"nodeID": "node-a", "healthyAt": "2026-11-11T10:00:00Z", "failedAt": ""},
+                          "status": {"currentState": "running"}},
+                         {"spec": {"nodeID": "", "healthyAt": "", "failedAt": ""}, "status": {"currentState": "stopped"}}]}
+        return volume, engine
+
+    def replicas(self):
+        return self.objects["/apis/longhorn.io/v1beta2/namespaces/longhorn-system/replicas"
+                            "?labelSelector=longhornvolume%3Dlh-restored"]["items"]
+
+    def test_a_restore_longhorn_places_on_fewer_copies_is_followed_not_failed(self):
+        volume, engine = self.degraded_restore()
+        item = {"ref": {"namespace": "lab", "name": "restored-data", "backup": "backup-123"}}
+        status, progress, message = operations._volume_restore(item)
+        self.assertEqual(("running", 52), (status, progress), "a copy is restoring: follow it")
+        self.assertEqual("Restoring backup data · 45%. Longhorn has not placed all volume copies yet: "
+                         "insufficient storage on node-b", message)
+        # restoreRequired false while a copy still restores: not finished.
+        volume["status"]["restoreRequired"] = False
+        self.assertEqual("running", operations._volume_restore(item)[0], "a copy is still restoring")
+        volume["status"]["restoreRequired"] = True
+        # Restored onto the one copy, still degraded: Longhorn says it is finished.
+        engine["restoreStatus"]["replica-a"].update(isRestoring=False, progress=100, state="complete")
+        engine["lastRestoredBackup"] = "backup-123"
+        self.assertEqual("running", operations._volume_restore(item)[0],
+                         "Longhorn has not cleared restoreRequired yet")
+        volume["status"]["restoreRequired"] = False
+        self.assertEqual(("succeeded", 100, "Restored PVC lab/restored-data is bound. 1 of 2 volume copies "
+                          "is ready so far. Longhorn adds the rest when a host can take them."),
+                         operations._volume_restore(item))
+        # Only a running copy that is healthy and has not failed counts.
+        self.replicas()[1].update(spec={"nodeID": "node-b", "healthyAt": "2026-11-11T10:00:00Z",
+                                        "failedAt": "2026-11-11T10:05:00Z"}, status={"currentState": "running"})
+        self.assertIn(" 1 of 2 ", operations._volume_restore(item)[2])
+        self.replicas()[1].update(spec={"nodeID": "node-b", "healthyAt": "2026-11-11T10:00:00Z", "failedAt": ""},
+                                  status={"currentState": "stopped"})
+        self.assertIn(" 1 of 2 ", operations._volume_restore(item)[2])
+        # Longhorn finished the second copy between its reads: no "rest" to add.
+        self.replicas()[1]["status"]["currentState"] = "running"
+        self.assertEqual(("succeeded", 100, "Restored PVC lab/restored-data is bound."),
+                         operations._volume_restore(item))
+        # The copies cannot be read: the job still ends, without the count.
+        del self.objects["/apis/longhorn.io/v1beta2/namespaces/longhorn-system/replicas"
+                         "?labelSelector=longhornvolume%3Dlh-restored"]
+        self.assertEqual(("succeeded", 100, "Restored PVC lab/restored-data is bound. Not every volume copy "
+                          "is placed yet. Longhorn adds the rest when a host can take them."),
+                         operations._volume_restore(item))
+        # Finished restoring another backup than this job's: not this job's restore.
+        item["ref"]["backup"] = "another-backup"
+        self.assertEqual("running", operations._volume_restore(item)[0])
+        item["ref"]["backup"] = "backup-123"
+        # Faulted, or an engine restore error, still fails the job.
+        volume["status"]["robustness"] = "faulted"
+        self.assertEqual("failed", operations._volume_restore(item)[0])
+        volume["status"]["robustness"] = "degraded"
+        engine["restoreStatus"]["replica-a"]["error"] = "restore failed"
+        self.assertEqual("failed", operations._volume_restore(item)[0])
+
+    def test_a_restore_no_copy_could_be_placed_for_still_fails_at_once(self):
+        # Longhorn sets restoreInitiated before it works out Scheduled, in the same update.
+        volume, engine = self.degraded_restore()
+        volume["status"].update(state="detached", robustness="unknown")
+        engine["restoreStatus"] = None
+        for replica in self.replicas():
+            replica["spec"].update(nodeID="", healthyAt="")
+        item = {"ref": {"namespace": "lab", "name": "restored-data", "backup": "backup-123"}}
+        self.assertEqual(("failed", 18, "insufficient storage on node-b"), operations._volume_restore(item))
+        # A copy placed on a host, its restore not started yet (the attaching window): wait.
+        self.replicas()[0]["spec"]["nodeID"] = "node-a"
+        self.assertEqual("running", operations._volume_restore(item)[0])
+        # A placed copy that has failed does not count as placed.
+        self.replicas()[0]["spec"]["failedAt"] = "2026-11-11T10:05:00Z"
+        self.assertEqual("failed", operations._volume_restore(item)[0])
+        # The copies cannot be read: wait rather than fail on a guess.
+        del self.objects["/apis/longhorn.io/v1beta2/namespaces/longhorn-system/replicas"
+                         "?labelSelector=longhornvolume%3Dlh-restored"]
+        status, _, message = operations._volume_restore(item)
+        self.assertEqual("running", status)
+        self.assertIn("insufficient storage on node-b", message)
 
     def test_smart_test_progress_is_persisted_through_shared_resolver(self):
         # The resolver's answers, asked back to back; the cadence between real
@@ -491,6 +596,110 @@ class BackupJobEndsTests(unittest.TestCase):
     def test_a_failed_backup_changes_nothing_in_the_cluster(self):
         self.job_at(state="Error")
         self.assertEqual([], self.kube.writes)
+
+
+class BackupThatNeverStartsTests(unittest.TestCase):
+    """A backup Longhorn does not move for BACKUP_START_LIMIT, counted only
+    while the jobs loop was looking, is marked as needing attention. It keeps
+    running (its guards, its Cancel) and gives Longhorn's own reason."""
+
+    STEP = 4 * 60   # one look per 4 minutes: under the gap that pauses a wait
+    WAIT = "Wait for backup nightly-0 to be deleted"   # a reason Longhorn's backup controller gives
+    NONE = "Longhorn gives no reason. This happens when the volume cannot be attached for the backup."
+    job_at = BackupJobEndsTests.job_at
+
+    def setUp(self):
+        BackupJobEndsTests.setUp(self)
+        self.now = 1_800_000_000.0
+        self.enterContext(mock.patch.object(operations, "_clock", lambda: self.now, create=True))
+
+    def watch(self, name, seconds):
+        """The jobs loop looks at the job every STEP for this long; its last look."""
+        for _ in range(int(seconds // self.STEP)):
+            self.now += self.STEP
+            operations.list_operations()
+        return self.find(name)
+
+    def find(self, name):
+        return next(job for job in operations.list_operations() if job["resource"]["name"] == name)
+
+    def moved(self, name, **status):
+        """Longhorn gives the Backup a new status."""
+        path = f"/apis/longhorn.io/v1beta2/namespaces/longhorn-system/backups/{name}"
+        backup = self.kube.object(path)
+        backup["status"] = status
+        self.kube.discard(path)
+        self.kube.add(backup)
+
+    def flagged(self, job):
+        return job["status"] == "running" and job["message"].startswith("Needs attention:")
+
+    def test_a_backup_with_no_progress_is_flagged_after_twelve_hours_with_longhorn_s_reason(self):
+        self.assertEqual(12 * 3600, getattr(operations, "BACKUP_START_LIMIT", None))
+        # Longhorn's states: "" is its new state; Pending carries its reason in status.messages.
+        for status, says in (({}, self.NONE), ({"state": ""}, self.NONE),
+                             ({"state": "Pending", "messages": {"ReconcileInfo": self.WAIT}}, f"Longhorn says: {self.WAIT}."),
+                             ({"state": "Pending", "messages": {"a": "Waiting for the engine e-1 to be ready", "b": "retry 2."}},
+                              "Longhorn says: Waiting for the engine e-1 to be ready. retry 2."),
+                             ({"state": "InProgress", "progress": 0}, self.NONE)):
+            with self.subTest(status=status):
+                name = self.job_at(**status)["resource"]["name"]
+                self.assertFalse(self.flagged(self.watch(name, 12 * 3600 - self.STEP)))
+                job = self.watch(name, self.STEP)
+                self.assertTrue(self.flagged(job), job["message"])
+                self.assertTrue(job["cancellable"], "Cancel stays offered")
+                self.assertIn("no progress for 12 hours", job["message"])
+                self.assertIn(says, job["message"])
+                self.assertIn("Cancel removes the waiting backup and its snapshot", job["message"])
+                self.assertIn("The job stays open because Longhorn may still start the backup and read its snapshot.", job["message"])
+                self.assertTrue(job["message"].endswith("Back up again once the cause has cleared."), job["message"])
+                self.assertNotIn("backup target", job["message"])
+        self.assertEqual([], self.kube.writes, "nothing is written to Longhorn")
+
+    def test_it_carries_on_by_itself_once_the_backup_starts(self):
+        name = self.job_at(state="Pending")["resource"]["name"]
+        self.assertTrue(self.flagged(self.watch(name, 12 * 3600)))
+        self.moved(name, state="InProgress", progress=10)
+        job = self.watch(name, self.STEP)
+        self.assertEqual(("running", "Backup inprogress"), (job["status"], job["message"]))
+
+    def test_a_backup_uploading_however_slowly_is_not_flagged(self):
+        name = self.job_at(state="InProgress", progress=3)["resource"]["name"]
+        self.assertFalse(self.flagged(self.watch(name, 24 * 3600)))
+
+    def test_a_backup_at_zero_percent_whose_upload_size_grows_is_not_flagged(self):
+        name = self.job_at(state="InProgress", progress=0)["resource"]["name"]
+        for hour in range(1, 25):
+            self.moved(name, state="InProgress", progress=0, newlyUploadDataSize=str(hour * 1024 ** 2))
+            job = self.watch(name, 3600)
+        self.assertFalse(self.flagged(job))
+
+    def test_the_wait_starts_again_once_the_backup_moved_even_briefly(self):
+        name = self.job_at(state="Pending")["resource"]["name"]
+        self.watch(name, 11 * 3600)
+        self.moved(name, state="InProgress", progress=20)
+        self.watch(name, self.STEP)
+        self.moved(name, state="Pending")
+        self.assertFalse(self.flagged(self.watch(name, 11 * 3600)))
+
+    def test_time_no_one_was_looking_pauses_the_wait(self):
+        name = self.job_at(state="Pending")["resource"]["name"]
+        self.watch(name, 11 * 3600)
+        self.now += 2 * 3600   # Homestead down: no look in between
+        self.assertFalse(self.flagged(self.watch(name, 3600 - 2 * self.STEP)), "the 2 hours down do not count")
+        self.assertTrue(self.flagged(self.watch(name, 3 * self.STEP)), "the 11 hours before still count")
+
+    def test_a_flagged_backup_does_not_hand_its_snapshot_to_the_sweep(self):
+        name = self.job_at(state="Pending")["resource"]["name"]
+        with operations.transaction() as t:
+            items = t.items
+            row = next(item for item in items if item["ref"].get("name") == name)
+            row["ref"].update(snapshot="hs-backup-1", snapshot_uid="uid-1")
+            t.save(items)
+        job = self.watch(name, 12 * 3600)
+        self.assertTrue(self.flagged(job))
+        stored = next(item for item in operations.stored() if item["id"] == job["id"])
+        self.assertNotIn("snapshot_pending", stored["ref"])
 
 
 if __name__ == "__main__":

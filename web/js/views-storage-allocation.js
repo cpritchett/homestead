@@ -22,19 +22,6 @@ function lhLargest(cap) {
     { tip: `The largest allocation for ${c} empty cop${c === 1 ? "y" : "ies"} on different hosts. This is not space for rebuilds and does not guarantee placement, because existing data and snapshots also need physical space.` })).join("");
 }
 
-/* The Volumes page's per-node card. */
-function lhCapacityCard(cap, st) {
-  if (!cap) return `<div class="card flat statwide"><div class="ctitle">Per-node disks</div><div class="csub">free of total</div>
-      ${(st?.disks || []).map(d => `<div class="drow"><div class="dl">${esc(lhShort(d.node))}</div>
-        <div class="dv mono nowrap">${esc(sizePair(d.avail_gb, d.cap_gb))}</div></div>`).join("") || '<div class="csub" style="margin-top:8px">Longhorn has not reported any host disks yet.</div>'}</div>`;
-  return `<div class="card flat statwide lh-card"><div class="between"><div class="ctitle">Allocated per host</div>
-      <span class="row" style="gap:10px"><a class="dim xs" data-need="admin" onclick="lhDisks()" data-tip="Every disk on every host. Disks can be added to Longhorn here.">Disks</a>
-        <a class="dim xs" onclick="go('settings');settingsTab('cluster')" data-tip="Over-provisioning is ${cap.over_provisioning}%">Longhorn settings</a></span></div>
-    ${lhNodeRows(cap) || '<div class="csub" style="margin-top:8px">Longhorn has not reported any host disks yet.</div>'}
-    <div class="dim xs" style="margin-top:8px">Largest empty volume</div><div class="row lh-largest">${lhLargest(cap)}</div></div>`;
-}
-window.lhCapacityCard = lhCapacityCard;
-
 /* Settings > Hardware and storage: over-provisioning, minimal free space, the V2 engine. */
 async function lhSettingsPaint() {
   const host = $("#lhSettingsCard");
@@ -71,12 +58,13 @@ async function lhSettingsPaint() {
       <p><b>Off:</b> those apps stay stopped until the failed host is back online.</p>
       <p><b>Storage:</b> either way, any volume with a copy on the failed host is left with one copy fewer. After ${esc(lhWaitWords(cap.replenish_wait ?? 600))}, Longhorn creates a new copy on another host if one has enough space. If none does, the volume runs with fewer copies until the failed host is back. A volume whose only copy is on the failed host is unavailable until then.</p>
       <p><b>Risk of turning it on:</b> Homestead cannot tell a host that has failed from one that has only lost its network connection. If the host is still running, its copy of an app may keep running too, and any data that copy writes after the switch-over is lost. Leave this off if the hosts sometimes lose their network connection while still running, or if an app must never run twice.</p>`, false, "lh-nodedown-why")}
-    ${"rwx_fast_failover" in cap ? `<div class="srows" style="margin-top:10px">${settingRow(`Restart network shares quickly after a host failure ${tip("Each network share (SMB or NFS) is served from one host. With this on, Longhorn moves it to another host within about a minute of a failure. When this is off, it moves only after Kubernetes stops waiting for the host, which takes several minutes.")}`, "",
+    ${"rwx_fast_failover" in cap ? `<div class="srows" style="margin-top:10px">${settingRow(`Restart network shares quickly after a host failure ${tip("Each network share (SMB or NFS) is served from one host. With this on, Longhorn moves it to another host within about a minute of a failure. When this is off, Longhorn starts moving it once Kubernetes marks the host as not ready, about a minute after the host stops answering. The share is usually back two or three minutes after the host stops answering.")}`, "",
       `<label class="toggle"><input type="checkbox" id="lh_rwxfast" ${cap.rwx_fast_failover ? "checked" : ""} ${admin ? "" : "disabled"}><span></span></label>`)}</div>` : ""}
     ${cap.replenish_choices ? `<div class="f" style="margin-top:10px"><label for="lh_replenish">Wait for a failed host before copying its data again</label>
       <select id="lh_replenish" ${admin ? "" : "disabled"}>${[...new Set([...cap.replenish_choices, cap.replenish_wait])].sort((a, b) => a - b)
         .map(w => `<option value="${w}" ${w === cap.replenish_wait ? "selected" : ""}>${esc(lhWaitWords(w))}</option>`).join("")}</select>
       <div class="ui-help">If the host is back within this time, only the changes are copied to it. After that, Longhorn copies its data to other hosts in full. A longer wait means less copying after a reboot or power cut, but volumes have one copy fewer for longer if a host has failed for good.</div></div>` : ""}
+    ${cap.orphan_auto_removal ? `<div class="dim small" id="lh_orphan_auto" style="margin-top:10px">${esc(cap.orphan_auto_removal.said)} ${tip(`An orphan record names a process or volume data Longhorn left behind on a host. One can keep the host from restarting. This is Longhorn's ${cap.orphan_auto_removal.setting || "orphan-resource-auto-deletion"} setting${cap.orphan_auto_removal.setting === "orphan-auto-deletion" ? "" : ", where instance means leftover processes and replica-data means leftover volume data"}. Homestead shows it and does not change it.`)}</div>` : ""}
     <div id="lh_nodes" class="lh-nodes">${lhNodeRows(cap)}</div>
     <div class="dim xs" style="margin-top:10px">Largest new volume ${tip("Above a host's limit, new volumes start with a copy missing, rebuilds wait and expansions are refused. Nothing already placed is moved.")}</div><div class="row lh-largest" id="lh_largest">${lhLargest(cap)}</div>
     <div class="dim xs" style="margin-top:8px">Only data actually written fills a disk: ${esc(sizeText((cap.nodes || []).reduce((s, n) => s + n.used_gb, 0)))} across all hosts now.</div>
@@ -134,5 +122,5 @@ window.lhSettingsSave = async () => {
 
 // Node only (tests): the same names, for require(). The browser has no `module`.
 if (typeof module === "object" && module.exports) module.exports = {
-  lhLevel, lhShort, lhNodeRows, lhLargest, lhCapacityCard, lhSettingsPaint, lhWaitWords, lhNodeDownChoice
+  lhLevel, lhShort, lhNodeRows, lhLargest, lhSettingsPaint, lhWaitWords, lhNodeDownChoice
 };

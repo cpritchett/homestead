@@ -23,6 +23,36 @@ function hostOsAge(at) {
   return seconds < 90 ? "just now" : fmtAgo(seconds);
 }
 
+/* The running kernel on the validated-versions list (homestead_validated). */
+function hostOsKernelStatus(k) {
+  if (!k) return "";
+  const names = { kubevirt: "KubeVirt", longhorn: "Longhorn", homestead: "Homestead" };
+  // Known to break something, until Homestead's own workaround, which is in place on this host.
+  if (k.status === "validated" && k.unaffected) return UI.chip("validated: no VMs here", "ok", { tip:
+    `This kernel breaks ${(k.affects || []).map(a => names[a] || a).join(", ") || "something"} (${k.reason || "see the validated-versions list"}), and this host runs no VMs.` });
+  if (k.status === "validated" && k.was === "bad") return UI.chip("validated with Homestead's fix", "ok", { tip:
+    `Without the fix this kernel breaks ${(k.affects || []).map(a => names[a] || a).join(", ") || "something"}: ${k.reason || ""}. `
+    + `Homestead applies the fix by itself from ${k.fixed_in}, and it is in place on this host.` });
+  if (k.status === "validated") return UI.chip("validated", "ok");
+  if (k.status === "bad") return UI.chip(`breaks ${(k.affects || []).map(a => names[a] || a).join(", ") || "something"}`, "bad", { tip: k.reason || "" });
+  if (k.status === "untested") return UI.chip("not yet validated", "neutral");
+  if (k.status === "not-covered") return '<span class="dim xs">Kernels are not validated on this system</span>';
+  return "";
+}
+
+/* Boot the last validated kernel: GRUB is pointed at it here, and the
+   restart is the host's normal restart review. */
+window.hostOsBootValidated = async (node, kernel) => {
+  if (!(await ask(`${node} boots on ${kernel}, the newest validated kernel it has, at its next restart. The restart review opens next.`,
+    { title: "Boot the last validated kernel", ok: `Boot ${kernel}` }))) return;
+  try {
+    const r = await api("/api/node/kernel/boot-validated", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ node }) });
+    toast(r.detail, "ok");
+    window.nodePowerReview(node, "reboot");
+  } catch (e) { toast(e.message, "bad"); }
+};
+
 function hostOsBody(node, f) {
   if (!f) return `${UI.lead("Not read yet. The leading Homestead reads each host within ten minutes of starting, then every six hours.")}
     ${UI.actions(UI.button("Check now", `hostOsCheck(${jsArg(node)})`, { id: "hosCheck", attrs: 'data-need="admin"' }))}`;
@@ -33,7 +63,7 @@ function hostOsBody(node, f) {
   const failed = f.failed_units || [];
   const facts = UI.facts([
     ["System", esc(f.os || "—")],
-    ["Kernel", `<span class="mono">${esc(f.kernel || "—")}</span>`],
+    ["Kernel", `<span class="mono">${esc(f.kernel || "—")}</span> ${hostOsKernelStatus(f.kernel_status)}`],
     ["Updates", updateText],
     ["Restart", f.reboot ? `${UI.chip("needed", "warn")} <span class="dim xs">${esc(f.reboot_for || "to finish an update")}</span>` : "Not needed"],
     ["Services", failed.length ? `${UI.chip(`${failed.length} failed`, "bad")} <span class="mono xs">${esc(failed.join(", "))}</span>` : "All running"],
@@ -49,6 +79,8 @@ function hostOsBody(node, f) {
   return `${facts}${list}
     <div class="dim xs" style="margin-top:8px">Read ${hostOsAge(f.at)}${lists}${last}</div>
     ${UI.actions([
+      f.kernel_status?.status === "bad" && f.kernel_fallback ? UI.button(`Boot ${f.kernel_fallback}…`,
+        `hostOsBootValidated(${jsArg(node)}, ${jsArg(f.kernel_fallback)})`, { kind: "pri", attrs: 'data-need="admin"' }) : "",
       f.reboot ? UI.button("Restart host…", `nodeActions(${jsArg(node)})`, { attrs: 'data-need="admin"' }) : "",
       UI.button("Check now", `hostOsCheck(${jsArg(node)})`, { id: "hosCheck", attrs: 'data-need="admin"' }),
       // The OS updates review: it holds automatic updates and refuses while a run is on.
@@ -200,22 +232,35 @@ function osUpdatesUnavailableHtml() {
     ? UI.callout("info", "Harvester updates its own hosts.", `The hosts' operating system is part of Harvester. ${UI.actions(UI.button("Open Cluster", "go('cluster')"))}`)
     : UI.callout("info", "Host updates are managed here only on k3s and RKE2.", "Use the platform's own tools to update this cluster's operating systems.");
 }
-window.osUpdatesCardPaint = async () => {
+/* While a check of the hosts runs, the card reads again 4 s after each
+   answer: a page poll, so nothing is read in a hidden tab, once when it is
+   shown, and it stops when Settings is left. One poll whatever paints the
+   card; a failed read ends it, as before, since the card then offers Try again. */
+let osUpdatesCheckPoll = null;
+function osUpdatesCheckFollow(running) {
+  if (!running) { osUpdatesCheckPoll?.stop(); osUpdatesCheckPoll = null; }
+  else if (!osUpdatesCheckPoll || osUpdatesCheckPoll.stopped) osUpdatesCheckPoll = UI.poll(signal => osUpdatesCardPaint(signal), 4000, { later: true, page: true });
+}
+// `signal` is the poll's own read; any other paint starts or ends the poll.
+// A card replaced while the read was on its way (Settings redrawn) drops the
+// answer but keeps the poll: the redraw's own paint has taken over the card,
+// and the next turn reads for the new one. Only no card at all ends it.
+window.osUpdatesCardPaint = async signal => {
   const card = $("#settingsHostUpdates");
-  if (!card) return;
+  if (!card) return false;
   const header = actions => `${UI.moduleHeader(`Host updates`, `Operating system packages, security updates and restarts`, `${actions}`)}`;
   try {
-    const r = await api("/api/os-updates");
-    if ($("#settingsHostUpdates") !== card) return;
-    if (!r.applies) { card.innerHTML = header("") + osUpdatesUnavailableHtml(); return; }
+    const r = await api("/api/os-updates", signal ? { signal } : undefined);
+    if (UI.pollCancelled(signal) || $("#settingsHostUpdates") !== card) return UI.pollCancelled(signal) || !$("#settingsHostUpdates") ? false : undefined;
+    const following = !!(r.applies && r.checking?.running);
+    if (!signal) osUpdatesCheckFollow(following);
+    if (!r.applies) { card.innerHTML = header("") + osUpdatesUnavailableHtml(); return false; }
     const s = r.settings || {}, schedule = s.schedule || {};
     const run = r.rollout?.status === "running" ? r.rollout : null;
     const last = run ? null : r.rollout || r.last;
     const days = OSU_DAYS.filter(([id]) => (schedule.days || []).includes(id)).map(([, label]) => label).join(", ");
     const windowText = schedule.enabled ? `${days} at ${String(schedule.hour ?? 0).padStart(2, "0")}:00 ${schedule.tz || ""}` : "Weekly window off";
     const check = r.checking || {};
-    clearTimeout(window._osuCheckTimer);
-    if (check.running) window._osuCheckTimer = setTimeout(() => osUpdatesCardPaint(), 4000);
     card.innerHTML = header(`${can("admin")
       ? UI.button(check.running ? "Checking hosts…" : "Check now", "osUpdatesCheckAll()", { icon: check.running ? "" : "refresh", id: "osuCheckAll", attrs: `data-need="admin"${check.running ? " disabled" : ""}` })
       : UI.button("Reload", "osUpdatesCardPaint()")}${can("admin")
@@ -233,9 +278,12 @@ window.osUpdatesCardPaint = async () => {
           Manage host updates to change the schedule or start a reviewed update.</p>
       </div>`;
     if (window.applyRole) applyRole();
+    return following ? undefined : false;
   } catch (e) {
-    if ($("#settingsHostUpdates") !== card) return;
+    if (UI.pollCancelled(signal) || $("#settingsHostUpdates") !== card) return UI.pollCancelled(signal) || !$("#settingsHostUpdates") ? false : undefined;
+    osUpdatesCheckFollow(false);
     card.innerHTML = header(UI.button("Try again", "osUpdatesCardPaint()")) + UI.callout("bad", "The host update status could not be read.", esc(e.message));
+    return false;
   }
 };
 
@@ -337,14 +385,38 @@ window.osUpdatesReviewPicked = () => osUpdatesReview(osUpdatesTicked());
 const OSU_REVIEW_TITLE = nodes => nodes.length === 1 ? `Update ${nodes[0]}` : `Update ${osuHosts(nodes.length)}`;
 const OSU_REVIEW_LOADING = '<div id="osuReviewLoading" class="empty"><span class="spin2"></span> checking the hosts</div>';
 /* One notice per dialog: a lone host's verdict is the notice, while several
-   hosts', or one under "can't start", are plain lines. */
+   hosts', or one under "can't start", are plain lines. The verdict answers
+   "After installing" (#1494). A restart refused is a line per reason: its
+   count first, what clears it and the names once opened, and the next step
+   as a line of its own. Several hosts' say the title, the rest behind More. */
+const OSU_NEXT = "After the updates install, press Restart host… on this host's row to review and restart it.";
+const OSU_NEXT_IF = "If it does not, press Restart host… on this host's row after the updates install.";
+// A drain blocker's names are its rows, each a sentence; the others' are names.
+function osUpdatesReasonNames(r) {
+  const names = r.names || [], count = r.count ?? null;
+  if (!names.length) return "";
+  if (String(r.kind || "").startsWith("drain-") || count === null) return names.map(n => /[.!?]$/.test(n) ? n : `${n}.`).join(" ");
+  return `${names.length < count ? `The first ${names.length}: ` : ""}${names.join(", ")}.`;
+}
 function osUpdatesVerdict(h, plain) {
-  const said = text => esc(text.replace(/^./, c => c.toUpperCase()).replace(/\.$/, ""));
+  if (h.restart_refusal && !h.restart_unread) {
+    const title = h.restart_may_clear ? `With this choice the updates install, and if ${h.node} needs a restart, Homestead may wait up to 15 minutes first.`
+      : `With this choice the updates install, but Homestead will not restart ${h.node} by itself.`;
+    const reasons = (h.restart_reasons || []).filter(r => r && r.text);
+    // Plain text: UI.notices and the lines below escape it.
+    const lines = reasons.length ? reasons.map(r => ({ short: r.text, more: [r.clears, osUpdatesReasonNames(r)].filter(Boolean).join(" ") }))
+      : [{ short: `${h.restart_refusal.replace(/^./, c => c.toUpperCase()).replace(/\.$/, "")}.`, whole: true }];
+    const next = h.restart_may_clear ? `This can clear by itself. ${OSU_NEXT_IF}` : OSU_NEXT;
+    // The next step stays under the bar, read before it is opened. An older
+    // server's one sentence: the notice cuts its short line itself.
+    if (!plain) return UI.notices(lines.map(line => [h.restart_may_clear ? "info" : "warn", line.whole ? line.short : line]), title,
+      { actions: `<p class="small osu-next">${esc(next)}</p>` });
+    const what = reasons.length ? `The ${reasons.length} reason${reasons.length === 1 ? "" : "s"}, and what to do` : "Why, and what to do";
+    return `<p class="small"><b>${esc(title)}</b></p>${UI.more(what, `<ul class="small osu-reasons">${lines.map(line =>
+      `<li class="osu-reason">${esc(line.short)}${line.more ? ` ${esc(line.more)}` : ""}</li>`).join("")}</ul><p class="small osu-next">${esc(next)}</p>`,
+      false, `osu-why-${h.node}`)}`;
+  }
   const [kind, title, body] = h.restart_unread ? ["warn", "The restart checks could not be read.", `${esc(h.restart_unread)} The updates still install, and a restart is checked when it is due.`]
-    : h.restart_refusal && h.restart_may_clear ? ["info", "If this host needs a restart, Homestead may wait up to 15 minutes first.",
-      `${said(h.restart_refusal)}. This can clear by itself. If it does not, the host waits for an admin to choose Restart host….`]
-    : h.restart_refusal ? ["warn", "If this host needs a restart, Homestead will not restart it automatically today.",
-      `${said(h.restart_refusal)}. The updates install, and the host then waits for an admin to choose Restart host….`]
     : ["info", "If this host needs a restart, it can go ahead.", plain ? "" : "It is drained, restarted, and uncordoned once it is ready with healthy volumes."];
   return plain ? `<p class="small"><b>${esc(title)}</b>${body ? ` ${body}` : ""}</p>` : UI.callout(kind, title, body);
 }
@@ -356,7 +428,7 @@ function osUpdatesReviewHost(h, several, plain) {
   return `${UI.facts([["Updates", count ? `${count} waiting ${h.security ? UI.chip(`${h.security} security`, "warn") : ""}` : "Up to date"], ["Restart", restart],
       h.homestead_here ? ["Homestead's leader", `${UI.chip("runs on this host", "info")} <span class="dim xs">A restart can stop this page from responding for a few minutes, but the update continues.${several ? " It is updated last." : ""}</span>`] : null])}
     ${count ? UI.more(`The ${count} update${count === 1 ? "" : "s"}`, `<div class="hos-updates">${h.updates.slice(0, 300).map(u => UI.chip(u.name, u.security ? "warn" : "neutral")).join("")}</div>`, false, `osu-${h.node}`) : ""}
-    <div class="osu-verdict">${osUpdatesVerdict(h, plain)}</div>
+    ${several ? `<div class="osu-verdict">${osUpdatesVerdict(h, plain)}</div>` : ""}
     ${h.unclean_restart ? `<p class="small dim">${esc(h.unclean_restart)}</p>` : ""}`;
 }
 function osUpdatesReviewHtml(review, restart) {
@@ -371,6 +443,7 @@ function osUpdatesReviewHtml(review, restart) {
     <div class="f"><label for="osu_review_restart">After installing</label><select id="osu_review_restart" onchange="osUpdatesReviewRestart()">
       <option value="when-needed"${restart === "when-needed" ? " selected" : ""}>Restart ${several ? "a host" : "it"} if an update needs one, drained first</option>
       <option value="never"${restart === "never" ? " selected" : ""}>Do not restart (restart manually)</option></select></div>
+    ${several ? "" : `<div class="osu-verdict">${osUpdatesVerdict(review.hosts[0], !!review.blocked)}</div>`}
     ${UI.actions(UI.button("Cancel", "modalBack()", { attrs: 'data-dialog-dismiss="true"' })
       + UI.button(OSU_REVIEW_TITLE(names), "osUpdatesReviewedApply()", { kind: "pri", id: "osu_review_go", attrs: 'data-need="admin"', disabled: !!review.blocked }))}
   </div>`;
@@ -428,22 +501,25 @@ window.osUpdatesReviewedApply = async () => {
 /* While an update runs, its progress, the hosts and the buttons follow it -
    without redrawing the settings someone may be editing. */
 let osUpdatesTimer = null;
+// A poll (#983), every 3 s from the dialog's own read. It reads on in a hidden tab (background: an update
+// run is followed as it happens); closing the dialog stops it (its body stays in the closed dialog, so the
+// check below alone never did).
 function osUpdatesFollow(run) {
-  clearTimeout(osUpdatesTimer);
+  osUpdatesTimer?.stop(); osUpdatesTimer = null;
   if (!run) return;
-  osUpdatesTimer = setTimeout(async () => {
-    if (!$("#osu_status")) return;                       // the dialog was closed
+  osUpdatesTimer = UI.poll(async signal => {
+    if (!$("#osu_status")) return false;                 // the dialog was replaced
     let r;
-    try { r = await api("/api/os-updates", { keep: true }); } catch (e) { return osUpdatesFollow(run); }
-    if (!$("#osu_status")) return;
+    try { r = await api("/api/os-updates", { keep: true, signal }); } catch (e) { return UI.pollCancelled(signal) ? false : undefined; }
+    if (UI.pollCancelled(signal) || !$("#osu_status")) return false;
     const now = osUpdatesRunning(r);
     $("#osu_status").innerHTML = osUpdatesStatusHtml(r);
     $("#osu_hosts").innerHTML = osUpdatesHostsHtml(r, true);
     if (window.applyRole) applyRole();
     if (!now !== !run || !now?.node?.waiting !== !run?.node?.waiting) { $("#osu_run").innerHTML = osUpdatesRunActions(now); if (window.applyRole) applyRole(); }
-    if (!now) { osUpdatesCardPaint(); return; }
-    osUpdatesFollow(now);
-  }, 3000);
+    if (!now) { osUpdatesCardPaint(); return false; }
+    run = now;
+  }, 3000, { later: true, background: true });
 }
 window.osUpdatesWindow = () => { $("#osu_window").hidden = !$("#osu_on").checked; };
 window.osUpdatesSave = async () => {

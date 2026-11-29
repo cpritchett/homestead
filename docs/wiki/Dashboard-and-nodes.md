@@ -242,7 +242,23 @@ was added, and the share the host was Ready is never changed.
 From a node you can:
 
 - **Cordon** it (no new pods) and **drain** it (move what runs there elsewhere),
-  before maintenance;
+  before maintenance. A host held cordoned by a cluster upgrade, a cluster
+  shutdown or a Longhorn V2 clean-up names that job on its page, and says
+  whether the job is still running or has ended. When an upgrade or a V2
+  clean-up has ended, check the job, then uncordon the host. When a cluster
+  shutdown has ended, use **Uncordon hosts** in the job. Other jobs (a restart,
+  maintenance, an OS update, making a host a server) and a V2 clean-up that
+  finished leave no mark, so the page shows plain "cordoned" for them.
+  **Cordon host**, **Uncordon host**, **Move apps off**, **Drain host** and the
+  host page's **Move everything off** clear the marks of a cluster upgrade, a
+  cluster shutdown and a Longhorn V2 clean-up on the host. So when a cluster
+  shutdown or a V2 clean-up ends, it leaves the host as the person set it. A
+  cluster upgrade that fails, is stopped or runs out of time leaves a host
+  cordoned, and names it, once a person has pressed **Cordon host** on it;
+  when that host's own upgrade succeeds, the system upgrade controller
+  uncordons it, as before. After the other actions, a cluster upgrade that has
+  not ended can still take the host back and uncordon it at its end, when the
+  cordon was made while its upgrade ran on that host.
 - open its **Disks** and give a new disk to Longhorn - see [Storage](Storage#disks);
 - run a **SMART self-test** on a drive (short or extended), followed in the job
   tray;
@@ -277,8 +293,9 @@ pod on another host while the old one might still run, so it:
   not on Longhorn. When Longhorn is installed and every volume is on
   Longhorn, the line links to the setting (**Settings → Hardware and
   storage → Longhorn storage**);
-- **moves** after its failover setting's delay - about 15 seconds, or
-  Kubernetes' default of about 5 minutes - when that setting does delete them and every volume it uses is on Longhorn, with a
+- **moves** after its failover setting's delay - 15 or 90 seconds, or
+  Kubernetes' default of 5 minutes, counted from when Kubernetes marks the host
+  as not ready, about a minute after it stops answering - when that setting does delete them and every volume it uses is on Longhorn, with a
   healthy copy elsewhere.
 
 A line that **couldn't be checked** means Homestead couldn't read where its
@@ -349,7 +366,12 @@ finishing, before anything is cordoned:
   checked again before it is removed, and the review then runs again. Records
   for a volume's data copy are only explained: removing one deletes that copy.
   A removed record stays, shown as being removed, until Longhorn has cleaned
-  up after it; review again a minute later.
+  up after it; review again a minute later. Each row also says whether
+  Longhorn removes such records by itself on this cluster, read from Longhorn's
+  `orphan-resource-auto-deletion` setting (`orphan-auto-deletion` before
+  Longhorn 1.9). Homestead shows the setting, also under Settings, Hardware and
+  storage, and does not change it. When the setting cannot be read, the row
+  says Homestead cannot tell.
 - Engines the host's instance-manager still lists that run elsewhere, or have
   no engine record.
 - Pods stuck terminating more than 15 minutes past their grace period, and
@@ -532,8 +554,13 @@ step is offered once that one is done.
   (`homestead.io/upgrade-cordon`) only when its cordon was made while that
   host's upgrade job ran, and uncordons only a host that still carries the
   mark, is Ready, and has no other host job on it. A host cordoned before
-  the upgrade, or by anyone else, stays as it is; **Cordon** or **Uncordon**
-  on the Hosts page makes the cordon yours and clears the mark. A host not yet safe is waited
+  the upgrade, or by anyone else, stays as it is. **Cordon host** on the Hosts
+  page makes the cordon a person's: an upgrade that fails, is stopped or runs
+  out of time leaves that host cordoned and names it (when the host's own
+  upgrade succeeds, the system upgrade controller uncordons it, as before).
+  **Uncordon host**, **Move apps off**, **Drain host** and **Move everything
+  off** clear the mark, but until the upgrade ends it can take back a host
+  cordoned while its upgrade ran there. A host not yet safe is waited
   for up to 15 minutes; then the job ends, naming each host left cordoned and
   why. Inspect it and use **Uncordon** once it is safe.
 - **Longhorn, KubeVirt and CDI** that Homestead installed (Settings > Hardware and storage >

@@ -32,6 +32,8 @@ import urllib.error
 import homestead_host_reads as READS
 import homestead_job_cadence as CADENCE
 import homestead_operations as OPS
+import homestead_kernel_hold as KERNEL_HOLD
+import homestead_validated as VALIDATED
 import homestead_pod_exec as POD_EXEC
 import homestead_shared as SHARED
 
@@ -54,10 +56,16 @@ if [ -r /etc/os-release ]; then . /etc/os-release; fi
 echo "OS ${PRETTY_NAME:-${ID:-Linux}}"
 echo "OSID ${ID:-} ${VERSION_ID:-}"
 echo "KERNEL $(uname -r)"
+echo "ARCH $(uname -m)"
+# A kernel setting a validated-versions workaround needs (homestead_validated.fixed).
+echo "SYSCTL kernel.apparmor_restrict_unprivileged_unconfined=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_unconfined 2>/dev/null)"
 echo "UP $(cut -d. -f1 /proc/uptime)"
 [ -f /var/run/reboot-required ] && echo "REBOOT $(tr '\n' ' ' < /var/run/reboot-required.pkgs 2>/dev/null | cut -c1-300)"
 if command -v apt-get >/dev/null 2>&1; then
   echo "PKG apt"
+  echo "KPKG $(dpkg-query -W -f='${Version}' "linux-image-$(uname -r)" 2>/dev/null)"
+  echo "KINST $(dpkg-query -W -f='${db:Status-Status} ${Package}=${Version}\n' 'linux-image-[0-9]*' 'linux-headers-[0-9]*' 2>/dev/null | awk '$1=="installed" {printf "%s ", $2}')"
+  echo "HOLDS $(apt-mark showhold 2>/dev/null | tr '\n' ' ')"
   [ "$REFRESH" = 1 ] && DEBIAN_FRONTEND=noninteractive apt-get -qq -o DPkg::Lock::Timeout=60 update >/dev/null 2>&1 && echo "REFRESHED"
   echo "LISTS $(ls -t /var/lib/apt/lists/*_Packages 2>/dev/null | head -n 1 | xargs -r stat -c %Y 2>/dev/null)"
   apt-get -s -o Debug::NoLocking=1 upgrade --with-new-pkgs 2>/dev/null | awk '/^Inst /{s=($0 ~ /-security/) ? "security" : ""; print "UPD " $2 "|" s}' | head -n 800
@@ -147,7 +155,9 @@ def _unescape(value):
 
 def parse(out, now=None):
     """The script's lines, as facts."""
-    facts = {"os": "", "id": "", "version": "", "kernel": "", "uptime_s": None, "package_manager": "",
+    facts = {"os": "", "id": "", "version": "", "kernel": "", "arch": "", "kernel_package_version": "",
+             "kernels": [], "held": [], "sysctl": {},
+             "uptime_s": None, "package_manager": "",
              "lists_at": None, "refreshed": False, "updates": [], "security": 0, "reboot": False, "reboot_for": "",
              "failed_units": [], "ntp": None, "root_total_gb": 0, "root_used_pct": 0, "upgrading": False,
              "last_upgrade": None, "disks": [], "complete": False,
@@ -162,6 +172,18 @@ def parse(out, now=None):
             facts["id"], _, facts["version"] = value.partition(" ")
         elif key == "KERNEL":
             facts["kernel"] = value
+        elif key == "ARCH":
+            facts["arch"] = value
+        elif key == "KPKG":
+            facts["kernel_package_version"] = value
+        elif key == "KINST":
+            facts["kernels"] = value.split()
+        elif key == "HOLDS":
+            facts["held"] = value.split()
+        elif key == "SYSCTL":
+            name, _, setting = value.partition("=")
+            if name and setting:
+                facts["sysctl"][name] = setting
         elif key == "UP" and value.isdigit():
             facts["uptime_s"] = int(value)
         elif key == "REBOOT":
@@ -252,21 +274,35 @@ def read(node, refresh=False, now=None):
     if not facts["complete"]:
         # The facts are one per line, so the last one says how far it got.
         last = next((line.split(" ", 1)[0] for line in reversed(out.splitlines()) if line.strip()), "")
-        raise ValueError(f"could not read {node}'s operating system: the check stopped part-way"
-                         + (f", after {last}" if last else "")
-                         + (f": {err.strip()[-160:]}" if (err or "").strip() else
-                            ". The host's kernel log (dmesg) says whether it ran out of memory"))
+        said = f"could not read {node}'s operating system: the check stopped part-way" + (f", after {last}" if last else "")
+        if (err or "").strip():
+            raise OPS.HostOutput(said, err.strip()[-160:])
+        raise ValueError(said + ". The host's kernel log (dmesg) says whether it ran out of memory")
     facts["at"] = int(now or time.time())
-    # The boot this read saw: a later restart makes its "restart needed" old news.
+    # The boot this read saw: a later restart makes its "restart needed" old
+    # news. And whether it runs VMs (KubeVirt labels the hosts it schedules
+    # VMs on), for a version that breaks only VMs (homestead_validated.unused):
+    # unread, it is None, which counts as running them.
     try:
-        facts["boot_id"] = ((kget(f"/api/v1/nodes/{node}") or {}).get("status") or {}).get("nodeInfo", {}).get("bootID", "")
+        item = kget(f"/api/v1/nodes/{node}") or {}
+        facts["boot_id"] = ((item.get("status") or {}).get("nodeInfo") or {}).get("bootID", "")
+        facts["runs_vms"] = ((item.get("metadata") or {}).get("labels") or {}).get("kubevirt.io/schedulable") == "true"
     except Exception:
-        facts["boot_id"] = ""
+        facts["boot_id"], facts["runs_vms"] = "", None
     with _lock:
         state = _load()
         state[node] = facts
         _save(state)
     return facts
+
+
+def facts_by_host():
+    """Every host's last read facts, for what acts on them (homestead_kernel_hold).
+    Empty when the record cannot be read: nothing is done from it."""
+    try:
+        return _load()
+    except SHARED.Unreadable:
+        return {}
 
 
 def stored(node):
@@ -325,7 +361,8 @@ def report(node=None):
     for name, facts in state.items():
         if node is None or name == node:
             facts = current(facts, boots.get(name, ""))
-            rows[name] = {**facts, "summary": summary(facts)}
+            rows[name] = {**facts, "summary": summary(facts), "kernel_status": VALIDATED.kernel_status(facts),
+                          "kernel_fallback": KERNEL_HOLD.fallback(facts)}
     return {"applies": applies(p), "hosts": rows, "every_s": EVERY, "checking": checking()}
 
 
@@ -368,7 +405,7 @@ def check_all(reader=None, wait=False):
             reader(name)
         except Exception as error:
             with _check_lock:
-                _CHECK["failed"][name] = str(error)[:160]
+                _CHECK["failed"][name] = getattr(error, "whole", str(error))[:160]   # as before, with what the host said
         with _check_lock:
             _CHECK["done"].append(name)
 
@@ -429,7 +466,7 @@ def tick(now=None):
             read_now.append(name)
         else:
             READS.failed(_FAILED, name, now)
-            print(f"host OS: {name}: {str(error)[:160]}", flush=True)
+            print(f"host OS: {name}: {getattr(error, 'whole', str(error))[:160]}", flush=True)   # the server log keeps what the host said
     return read_now
 
 
@@ -466,6 +503,11 @@ def upgrade_begin(node, facts=None, ref=None):
     if facts.get("upgrading"):
         raise ValueError(f"{node} is installing updates already")
     command = UPGRADE[manager]
+    kernel = KERNEL_HOLD.install_command(facts) if manager == "apt" else ""
+    if kernel:
+        # The newest validated kernel by its exact version, after the package
+        # lists are fresh: the held meta packages would bring in no kernel.
+        command = command.replace(" && ", f" && {kernel} && ", 1)
     # This launch's own id goes into the result, so a result left by an
     # earlier install is never read as this one's (upgrade_state(run=)).
     run = secrets.token_hex(6)
@@ -489,7 +531,7 @@ def upgrade_begin(node, facts=None, ref=None):
         raise
     if "STARTED" not in out:
         hostrun.let_go(node, lease)
-        raise ValueError(f"updates on {node} did not start: {(err or out)[-200:]}")
+        raise OPS.HostOutput(f"The updates on {node} did not start, because the host did not confirm the launch", (err or out)[-200:])
     if ref is not None:
         ref.update(lease=lease, run=run)
     return manager
@@ -526,7 +568,10 @@ def upgrade_start(node, ops):
     """Install every waiting update on node, detached on the host, as a job."""
     facts = read(node)
     held = {}
-    manager = upgrade_begin(node, facts, held)
+    try:
+        manager = upgrade_begin(node, facts, held)
+    except OPS.HostOutput as error:
+        raise ValueError(error.whole) from None   # the answer to the person who asked keeps what the host said
     ref = {"node": node, "since": time.time(), "manager": manager, **held}
     return ops.start("host-os", _title(node, facts), {"kind": "Node", "name": node}, "/nodes", ref,
                      _unconfirmed(ref) if ref.get("unconfirmed") else f"{manager} is installing updates on {node}")
@@ -570,8 +615,10 @@ def _step(item, now=None):
             return "failed", 100, f"No result from {node}'s update after two hours. See {LOG} there."
         if ref.get("unconfirmed") and not now_state.get("active"):
             return "running", 50, _unconfirmed(ref)
-        last = now_state["last"]
-        return "running", 50, f"Installing on {node}: {last}" if last else f"Installing updates on {node}"
+        if now_state["last"]:
+            OPS.note_output(item, [now_state["last"]])
+            return "running", 50, f"Installing updates on {node}. Its latest output is in the job's Log."
+        return "running", 50, f"Installing updates on {node}"
     try:
         facts = read(node)
     except Exception:
@@ -612,6 +659,9 @@ def alert_facts(state=None):
                           "title": f"{node}: {', '.join(host['failed_units'][:3])} failed",
                           "resolved": f"No failed services reported on {node}", "body": "Review failed services on the host.", "signals": {unit: 1 for unit in host["failed_units"]},
                           "href": f"/nodes?node={node}&section=hostos"})
+        bad_kernel = VALIDATED.kernel_alert(node, host, f"/nodes?node={node}&section=hostos")
+        if bad_kernel:
+            facts.append(bad_kernel)
         if host.get("root_used_pct", 0) >= 90:
             facts.append({"key": f"hostos:{node}:root", "category": "degraded", "severity": "degraded",
                           "title": f"{node}'s root filesystem is {host['root_used_pct']}% full",

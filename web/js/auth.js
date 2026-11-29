@@ -37,7 +37,10 @@ window.fetch = async (url, opts = {}) => {
   const served = r.headers?.get?.("X-Homestead-Version");
   const target = opts.headers?.["X-Homestead-Cluster"];
   const remote = target && target !== window.FLEET?.view?.self;
-  if (!remote && served && typeof HOMESTEAD_VERSION === "string" && served !== HOMESTEAD_VERSION) homesteadUpdated(served);
+  // A build that is not a release answers with the name its page names its files by
+  // (assetVersion, views-overview.js); a release, with the version core.js says.
+  if (!remote && served && typeof HOMESTEAD_VERSION === "string" && served !== HOMESTEAD_VERSION
+      && served !== (typeof assetVersion === "function" ? assetVersion() : HOMESTEAD_VERSION)) homesteadUpdated(served);
   return r;
 };
 
@@ -67,8 +70,10 @@ window.homesteadUpdated = served => {
   bar.className = "signin-lapsed homestead-updated";
   bar.setAttribute("role", "status");
   const version = String(served).replace(/[^0-9A-Za-z.+-]/g, "");
-  bar.innerHTML = mine ? `<span class="spin2"></span><span>Homestead is now v${version}. Loading it…</span>`
-    : `<span>Homestead was updated to v${version}.</span><button class="btn sm pri" type="button" onclick="location.reload()">Reload</button>`;
+  // A build that is not a release is named by a hash: no version a person reads.
+  const release = /^\d+\.\d+\.\d+([-+][0-9A-Za-z.]+)?$/.test(version);
+  bar.innerHTML = mine ? `<span class="spin2"></span><span>${release ? `Homestead is now v${version}.` : "Homestead was updated."} Loading it…</span>`
+    : `<span>Homestead was updated${release ? ` to v${version}` : ""}.</span><button class="btn sm pri" type="button" onclick="location.reload()">Reload</button>`;
   document.body.appendChild(bar);
 };
 const _fetch = window.fetch;
@@ -117,7 +122,7 @@ async function authState() {
 
 /* Homestead is up but its cluster is not answering: say so, and keep trying. */
 function clusterUnavailable(error, cause = "") {
-  gate(`<img class="mark" src="/assets/homestead-mark.svg?v=2.8.335-dev.16" alt="">
+  gate(`<img class="mark" src="/assets/homestead-mark.svg?v=2.9.1-dev.6" alt="">
     <h2>Homestead</h2><p class="sub">Waiting for the cluster</p>
     <div class="gateerr">${esc(error || "The Kubernetes API did not respond.")}</div>
     ${cause ? `<p class="dim xs gatecause"><b>Cause:</b> ${esc(cause)}</p>` : ""}
@@ -219,7 +224,7 @@ function loginForm(err, setup) {
   let remember = true;
   try { remember = localStorage.getItem("homestead.remember") !== "0"; } catch (e) { /* ticked */ }
   gate(`
-    <img class="mark" src="/assets/homestead-mark.svg?v=2.8.335-dev.16" alt="">
+    <img class="mark" src="/assets/homestead-mark.svg?v=2.9.1-dev.6" alt="">
     <h2>${setup ? "Set up Homestead" : "Homestead"}</h2>
     <p class="sub">${setup ? "Create the first administrator account" : "Sign in to continue"}</p>
     ${err ? `<div class="gateerr">${esc(err)}</div>` : ""}
@@ -493,7 +498,7 @@ window.apiKeysPaint = async () => {
   STATE.data.apiKeys = found;
   // A list of like things: a stacked table, its buttons an actionBar.
   const rows = found.keys.map(k => `<tr>
-      <td><b>${esc(k.name)}</b> ${k.expired ? UI.chip("expired", "bad") : ""}${k.mcp ? ` ${UI.chip("MCP", "neutral")}` : ""}<div class="dim xs">made by ${esc(k.owner)}${k.networks.length ? ` · only from ${esc(k.networks.join(", "))}` : ""}</div></td>
+      <td><b>${esc(k.name)}</b> ${k.expired ? UI.chip("expired", "bad") : ""}${k.mcp ? ` ${UI.chip("MCP", "neutral")}` : ""}${k.unattended ? ` ${UI.chip("No approval", "warn", { tip: "AI agents using this key act without a person's approval" })}` : ""}<div class="dim xs">made by ${esc(k.owner)}${k.networks.length ? ` · only from ${esc(k.networks.join(", "))}` : ""}</div></td>
       <td data-label="May">${k.scopes.map(s => UI.chip(s, "neutral")).join(" ")}</td>
       <td data-label="Expires" class="small">${esc(keyUntil(k.expires))}</td>
       <td data-label="Last used" class="small">${k.last_used ? `${esc(agoText(k.last_used))}${k.last_ip ? `<div class="dim xs mono">${esc(k.last_ip)}${k.last_ip_node ? ` ${UI.chip("host", "neutral", { tip: "A host's address inside the cluster, not the client's address" })}` : ""}</div>` : ""}` : '<span class="dim">Never</span>'}</td>
@@ -520,8 +525,16 @@ function apiKeyForm(key) {
       esc(text) + ((implies[scope] || []).length ? `<div class="dim xs">Includes ${esc(implies[scope].join(", "))}</div>` : ""),
       `<label class="toggle"><input type="checkbox" class="ak-scope" value="${esc(scope)}" ${chosen.has(scope) ? "checked" : ""}><span></span></label>`)).join("")
     + settingRow("Allow AI agents (MCP)", "Lets an AI assistant use this key at the MCP endpoint, within these scopes. When this is off, the key works only on the API.",
-      `<label class="toggle"><input type="checkbox" id="ak_mcp" ${key?.mcp ? "checked" : ""}><span></span></label>`);
+      `<label class="toggle"><input type="checkbox" id="ak_mcp" ${key?.mcp ? "checked" : ""} onchange="apiKeyMcpChanged()"><span></span></label>`)
+    + settingRow("Act without approval", "Deleting, restoring, storage moves and admin-only changes run as soon as the agent asks, as the key's maker, instead of waiting for a person to approve them. Every action is still recorded on the Agents page. Turn this on only for an agent trusted with everything these scopes allow.",
+      `<label class="toggle"><input type="checkbox" id="ak_unattended" ${key?.unattended ? "checked" : ""} ${key?.mcp ? "" : "disabled"}><span></span></label>`);
 }
+// Acting without approval is an MCP setting: it is off, and cannot be set, while MCP is.
+window.apiKeyMcpChanged = () => {
+  const box = $("#ak_unattended");
+  box.disabled = !$("#ak_mcp").checked;
+  if (box.disabled) box.checked = false;
+};
 window.apiKeyPreset = list => {
   const want = new Set(JSON.parse(list));
   for (const box of $$(".ak-scope")) box.checked = want.has(box.value);
@@ -545,7 +558,8 @@ window.apiKeyEdit = id => {
 };
 window.apiKeySave = async (button, id) => {
   const body = { id, name: $("#ak_name").value.trim(), scopes: $$(".ak-scope").filter(c => c.checked).map(c => c.value),
-    mcp: $("#ak_mcp").checked, networks: $("#ak_nets").value.split(/[\s,]+/).filter(Boolean) };
+    mcp: $("#ak_mcp").checked, unattended: $("#ak_mcp").checked && $("#ak_unattended").checked,
+    networks: $("#ak_nets").value.split(/[\s,]+/).filter(Boolean) };
   if ($("#ak_ttl").value) body.ttl_seconds = +$("#ak_ttl").value;
   if (!body.name) return toast("Enter a name for the key", "bad");
   if (!body.scopes.length) return toast("Choose at least one scope", "bad");
@@ -569,7 +583,7 @@ window.apiKeyNew = () => {
 
 window.apiKeyMake = async button => {
   const body = { name: $("#ak_name").value.trim(), scopes: $$(".ak-scope").filter(c => c.checked).map(c => c.value),
-    mcp: $("#ak_mcp").checked, ttl_seconds: +$("#ak_ttl").value, networks: $("#ak_nets").value.split(/[\s,]+/).filter(Boolean) };
+    mcp: $("#ak_mcp").checked, unattended: $("#ak_mcp").checked && $("#ak_unattended").checked, ttl_seconds: +$("#ak_ttl").value, networks: $("#ak_nets").value.split(/[\s,]+/).filter(Boolean) };
   if (!body.name) return toast("Enter a name for the key", "bad");
   if (!body.scopes.length) return toast("Choose at least one scope", "bad");
   button.disabled = true;

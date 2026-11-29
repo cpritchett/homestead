@@ -506,7 +506,6 @@ b.uptime-ok{color:var(--ok)}b.uptime-warn{color:var(--med)}b.uptime-bad{color:va
 }
 /* Pills and tags left are buttons and links (pillbtn, tagbtn, linkish) and a few
    special shapes; every status chip is UI.chip (#543). */
-.pill.crit{background:linear-gradient(135deg,#ff4d4f,#ff2d55);color:#fff;box-shadow:0 3px 14px rgba(255,77,79,.35)}
 .pill.low{background:rgba(255,255,255,.08);color:#d2d2da;border:1px solid var(--line2)}
 /* warn and info were used across the app with no style, so they read as bare text. */
 .pill{white-space:nowrap}
@@ -1134,14 +1133,32 @@ html[data-theme="light"] #net_editor .net-access-choice:has(input:checked),html[
 /* Keep desktop td elements in table layout. Flex only their contents, so
    multi-line names, usage and health reasons share the same row boundaries. */
 .voltable .volname-content{display:flex;flex-direction:column;gap:3px;min-width:0}
-.vol-copies{overflow-wrap:anywhere}.vol-copies .warn{color:var(--med)}
+/* Volumes (design.md "Resource list"): the name opens the details sidebar, a
+   problem colours the row's edge and says why, copies are dots. */
+.voltable .vol-open{padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.voltable .vol-open:hover b{text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--mut)}
+.voltable .vol-open:focus-visible{border-radius:6px}
+.vol-state{font-size:12.5px}
+/* Under the dots: a copy missing, or a rebuild or restore and how far it is. */
+/* A short reason beside a chip, or under a value (UI.reason). */
+.ui-reason{color:var(--mut);max-width:360px;overflow-wrap:anywhere;white-space:normal}
+.ui-reason.under{display:block;margin-top:3px;max-width:220px}
+.ui-reason .volprogress{margin:2px 0 4px}
+.voltable .forecast-tag{margin-top:2px}
+.voltable tr.vol-problem.bad>td:first-child{box-shadow:inset 3px 0 0 var(--crit)}
+.voltable tr.vol-problem.warn>td:first-child{box-shadow:inset 3px 0 0 var(--med)}
+.copydots{display:inline-flex;gap:4px;align-items:center;padding:3px 0}
+.copydot{width:9px;height:9px;border-radius:50%;background:var(--ok)}
+.copydot.warn{background:var(--med)}
+.copydot.missing{background:transparent;box-shadow:inset 0 0 0 1.5px var(--med)}
+.details-icon{display:grid;place-items:center;width:34px;height:34px;flex:0 0 34px;border-radius:10px;background:var(--surf2);color:var(--mut)}
+.details-icon .btnicon{width:17px;height:17px}
 .voltable .volname b{line-height:1.3;overflow-wrap:anywhere}
-.voltable .volname .mono{font-size:10px;line-height:1.3}
 .voltable .volusage{min-width:150px}
 .voltable .volusage-body{display:flex;flex-direction:column;align-items:stretch;gap:3px;flex:1;min-width:0}
 .voltable .volusage-line{display:flex;align-items:center;gap:8px;min-width:0}
 .voltable .volusage .meter{flex:1}
-.voltable .volusage .mono{font-size:10px;white-space:normal;overflow-wrap:anywhere}
+.voltable .volusage .mono{font-size:10px;white-space:nowrap}
 .voltable td{vertical-align:middle}
 .voltable .volactions{width:1%;white-space:nowrap}
 .snapshot-timeline{position:relative;display:flex;flex-direction:column;gap:14px;padding:12px 0}
@@ -1425,6 +1442,43 @@ body[data-role="viewer"] .btn.danger{opacity:.4;pointer-events:none}
   .crumb{display:none}
 }
 
+/* A phone's top bar (design.md "One bar", core-paint phoneBar): the title
+   is the page, or its family's name over a picker of its pages; ＋ is the
+   page's main button. The cluster switch is in the menu and the breadcrumb
+   goes. Refresh goes too: pulling the page down refreshes it (mobile-refresh.js
+   in the installed app, the browser's own pull in a tab), and the menu keeps
+   Reload app. The setup guide's button stays. */
+.phone-primary{display:none}
+@media(max-width:560px){
+  #crumb{display:none!important}
+  #refresh{display:none!important}
+  .topleft,.topleft>div:not(.pagebar){min-width:0}
+  .phone-primary:not([hidden]){display:grid;width:38px;height:38px;border-radius:50%;background:var(--tx);color:var(--bg);border-color:var(--tx)}
+  .phone-primary svg{width:19px;height:19px;stroke-width:2.4}
+  #title{display:block;min-width:0;font-size:19px;line-height:1.15;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  body.title-picks #title{display:flex;flex-direction:column}
+  .title-family{font-size:11.5px;font-weight:550;color:var(--mut);letter-spacing:0}
+  .title-pick{position:relative;display:inline-flex;align-items:center;gap:4px;max-width:100%}
+  .title-pick select{appearance:none;-webkit-appearance:none;margin:0;padding:0 18px 0 0;border:0;background:transparent;color:var(--tx);font:inherit;font-weight:700;min-height:0;width:auto;max-width:100%;text-overflow:ellipsis;cursor:pointer;field-sizing:content}
+  .title-pick svg{position:absolute;right:0;width:14px;height:14px;color:var(--mut);pointer-events:none}
+  /* The picker in the title replaces the page's tab strip; ＋ replaces its main button. */
+  body.title-picks .phead>div:first-child>.pagetabs{display:none}
+  body.phone-plus .phead .page-actions:not(.store-search)>button.btn.pri,body.phone-plus .collection-mobile-toolbar>button.btn.pri{display:none}
+  /* The summary line with ⋯ beside it, when ⋯ is all the header has left
+     (its main button is ＋; syncPhoneBar marks it). A header with more keeps its own layout. */
+  .phead.phone-slim{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;column-gap:12px}
+  /* Room for the title beside search, the guide, ＋, the bell and the account. */
+  .topright{gap:4px}
+  body.title-picks #title .title-pick{font-size:17px}
+  /* body: ahead of the collection page's own phone rules further down. */
+  body .collection-mobile-head{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:10px}
+  body .collection-mobile-head>.collection-mobile-summary{grid-column:1;grid-row:1;margin:0}
+  body .collection-mobile-head>.collection-mobile-toolbar{grid-column:2;grid-row:1}
+  body .collection-mobile-toolbar .wl-group-select{flex:0 1 auto;width:auto;max-width:44vw}
+  body .collection-mobile-toolbar .list-options-label{display:none}
+  body .collection-mobile-toolbar .list-options>summary.btn{width:44px;justify-content:center;padding:8px!important}
+}
+
 /* temperatures */
 .t-ok{color:var(--ok)} .t-warm{color:var(--med)} .t-hot{color:var(--crit)}
 .bignum.t-hot,.midnum.t-hot{color:var(--crit)}
@@ -1500,11 +1554,8 @@ body[data-role="viewer"] .btn.danger{opacity:.4;pointer-events:none}
 .seg.iconseg button{padding:6px 10px;display:grid;place-items:center}
 .seg .btnicon{width:15px;height:15px}
 .btn.iconic{padding:5px 8px;gap:0;min-width:30px}
-/* Containers as rows: every workload on one line, its actions as icons. */
+/* Containers as rows: every app on one line, one labelled action and ⋯. */
 .wltable-wrap{overflow:visible;container-type:inline-size;container-name:container-rows}
-/* Uptime is an extra column only when the list itself has room for it. */
-.wltable .wl-uptime{display:none}
-@container container-rows (min-width:1100px){.wltable .wl-uptime{display:table-cell}}
 .pill.slim{padding:2px 8px;font-size:11px;box-shadow:none}
 /* A page's shape while its data is on the way, and a page shown from last time. */
 .skel{display:block;position:relative;overflow:hidden;border-radius:9px;background:rgba(255,255,255,.045)}
@@ -1533,13 +1584,33 @@ th.sortable[aria-sort="descending"]::after{content:" ↓";color:var(--tx)}
 .wltable td{vertical-align:middle}
 .wltable .wl-name{max-width:280px}.wltable .wtitle{min-width:0}
 .wltable .wtitle>div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.wltable .wl-image{max-width:280px}
-.wltable .wl-imagetext{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:280px;color:var(--dim)}
-.wltable .wl-image .ui-chip{height:auto;padding:1px 6px;font-size:10px;margin-top:3px}
+/* The name opens the details sidebar; a problem colours the row's edge and
+   says why beside its chip (design.md "Resource list"). */
+.wltable .wl-open{display:flex;align-items:center;gap:9px;min-width:0;max-width:100%;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.wltable .wl-open:hover b{text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--mut)}
+.wltable .wl-open:focus-visible{border-radius:6px}
+.wltable .wl-hardware{display:inline-flex;gap:4px;vertical-align:middle;margin-left:4px}
+.wltable .wl-hardware .ui-chip{height:auto;padding:1px 6px;font-size:10px}
+.wltable .wl-state{font-size:12.5px}
+.wltable tr.wl-problem.bad>td:first-child{box-shadow:inset 3px 0 0 var(--crit)}
+.wltable tr.wl-problem.warn>td:first-child{box-shadow:inset 3px 0 0 var(--med)}
+/* A ⋯ menu's group headings. */
+.actionmenu-group{padding:7px 9px 3px;font-size:10.5px;font-weight:650;letter-spacing:.05em;text-transform:uppercase;color:var(--mut)}
+.actionmenu-group:not(:first-child){margin-top:4px;padding-top:9px;border-top:1px solid var(--line)}
+/* A summary line's links to what needs attention. */
+.linkish.sum-link{padding:0}.linkish.sum-bad,.sum-bad{color:var(--crit)}.linkish.sum-warn,.sum-warn{color:var(--med)}.linkish.sum-info{color:var(--low)}
+/* A phone says the short form of a summary that has one. A summary line with
+   no group picker beside it keeps the picker's height, so every list page's
+   table starts at the same place. */
+.sum-narrow{display:none}
+@media(min-width:561px){.phead>div:first-child:not(:has(.wgroup-bar))>p:has(>.sum-wide){padding:9px 0 10px}}
+@media(max-width:560px){.sum-wide{display:none}.sum-narrow{display:inline}}
+/* Containers' group: a picker at the right of the summary line. */
+.wgroup-pick{display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
+.wgroup-pick .wl-group-select{min-height:34px;padding:6px 30px 6px 12px;font-size:12.5px;font-weight:600}
 .wltable .wl-actions{width:1%}.wltable .wl-actions .wacts{justify-content:flex-end;gap:4px;flex-wrap:nowrap;min-height:0}
 .wltable .actionmenu{margin-left:0}
 .wltable .waccess .plink,.wltable .waccess .tag{padding:2px 7px}
-@media(max-width:1320px){.wltable .wl-image{display:none}}
 @media(max-width:1060px) and (min-width:561px){.wltable .wl-access{display:none}}
 /* Onboarding: a form in sections, then one plan's three ways to boot and its timeline. */
 .modalbox[data-context="onboard"]{width:min(1080px,100%)}
@@ -1687,9 +1758,9 @@ html[data-theme="light"] .compose-editor{background:#fff}
 .movecard.blocked:hover{transform:none;box-shadow:none;border-color:var(--line)}
 @media(max-width:560px){.movegrid,.smart-threshold-values{grid-template-columns:1fr}}
 
-/* Narrower than this the seven columns cannot fit. Rather than a card with a
+/* Narrower than this the six columns cannot fit. Rather than a card with a
    heading per line, each volume folds into three: what it is and what can be
-   done to it, then its state as chips, then how full it is. No side scroll. */
+   done to it, then its state, copies and users, then how full it is. No side scroll. */
 @media(max-width:1080px){
   .voltable{overflow:visible}
   .voltable table,.voltable tbody,.voltable tr{display:block;width:100%}
@@ -1707,14 +1778,16 @@ html[data-theme="light"] .compose-editor{background:#fff}
   /* A flex item of its own, full width and no height: it ends the first line
      so the name keeps the actions company and nothing else joins them. */
   .voltable tr::after{content:"";flex:1 1 100%;order:2;height:0}
-  .voltable td[data-label="Health"]{order:3}
-  .voltable td[data-label="Mode"]{order:4}
-  .voltable td[data-label="Last used"]{order:5}
-  .voltable td[data-label="Attached to"]{order:6;flex:0 1 auto;flex-wrap:wrap}
-  /* Why a volume is unhealthy is a sentence, so it takes a line of its own
-     rather than stretching the one the chips sit on. */
-  .voltable td.hasreason{flex:1 1 100%;flex-wrap:wrap}
+  .voltable td[data-label="Copies"]{order:3;flex-wrap:wrap}
+  .voltable td[data-label="Last used"]{order:4}
+  .voltable td[data-label="Attached to"]{order:5;flex:0 1 auto;flex-wrap:wrap}
+  .voltable .ui-reason.under{margin:0;max-width:none}
+  .voltable tr.vol-problem:is(.bad,.warn)>td:first-child{box-shadow:none}
+  .voltable tr.vol-problem.bad{box-shadow:inset 3px 0 0 var(--crit)}
+  .voltable tr.vol-problem.warn{box-shadow:inset 3px 0 0 var(--med)}
   .voltable .volusage{order:7;flex:1 1 100%;min-width:0}
+  .voltable .volusage-body{align-items:flex-start}
+  .voltable .volusage-line{width:100%}
   .voltable .volusage .mono{flex:0 0 auto}
   .voltable .volume-reason{flex:1 1 100%;max-width:none;margin:0}
   .voltable .volprogress{flex:1 1 100%;max-width:none;margin:2px 0 0}
@@ -2142,6 +2215,64 @@ div.ipam-line.dim{display:block}
 .vm-host{margin-left:auto;color:var(--tx)}
 .vm-host::before{content:"on ";color:var(--dim)}
 .vm-table .vm-addr{flex-wrap:nowrap}
+/* Data protection's volumes and schedules (views-protect-volumes.js): a coloured edge for what needs a person. */
+.protect-table tr.protect-problem.bad>td:first-child,.schedules-table tr.protect-problem.bad>td:first-child{box-shadow:inset 3px 0 0 var(--crit)}
+.protect-table tr.protect-problem.warn>td:first-child,.schedules-table tr.protect-problem.warn>td:first-child{box-shadow:inset 3px 0 0 var(--med)}
+.protect-table tr{cursor:pointer}
+.protect-open{padding:0;color:var(--tx);font-weight:650;text-align:left}
+.protect-kept{display:flex;align-items:center;gap:12px;margin-top:14px;padding:12px 16px}
+.protect-kept>div{flex:1 1 auto;min-width:0;font-size:13px}
+.protect-kept-dot{width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:var(--low)}
+.protect-foot{margin:12px 0 0}
+/* Network shares (views-storage-shares-details.js): the servers a line each, and a share's row. */
+.share-servers{display:grid;gap:0;padding:4px 16px;margin-bottom:14px}
+.share-server{display:flex;align-items:center;gap:10px;padding:10px 0;min-width:0}
+.share-server+.share-server{border-top:1px solid var(--line)}
+.share-server>div:first-of-type{flex:1 1 auto;min-width:0;font-size:13px}
+.share-dot{width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:var(--ok)}
+.share-dot.bad{background:var(--crit)}
+/* Hosts (views-hosts.js): a card ends with whether it can restart safely, then its two main actions. */
+.hostcard{display:flex;flex-direction:column;gap:12px}
+.host-open{padding:0;color:var(--tx);font-weight:680;text-align:left}
+.host-verdict .ui-callout{margin:0}
+.host-verdict-reading{padding:8px 0}
+.host-actions .actionbar{flex-wrap:wrap}
+/* The cards on one line share their rows (a subgrid), so the head, uptime, CPU, memory, disks, apps,
+   restart verdict and buttons line up across them; each row is as tall as its tallest card's part.
+   A card has eight rows: views-hosts.js hostCard, with CPU, memory and disks lifted out of .nodemetrics. */
+.hostgrid>.hostcard{display:grid;grid-template-rows:subgrid;grid-row:span 8;row-gap:12px;align-content:start}
+.hostgrid>.hostcard>.nodemetrics{display:contents}
+.hostgrid .host-storage{display:grid;gap:9px;align-content:start}
+.hostgrid .host-verdict{display:flex;flex-direction:column}
+.hostgrid .host-verdict>.ui-callout{flex:1}
+/* Cluster (views-cluster.js): the hosts in one line, and the platform services as chips. */
+.cluster-hosts-line{display:flex;align-items:center;gap:12px;padding:12px 16px;margin:14px 0}
+.cluster-hosts-line>div{flex:1 1 auto;min-width:0;font-size:13px}
+.cluster-service-chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+/* A service with its health as a dot: a status item, not a chip (UI.chip has no dot). */
+.cluster-service-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid var(--line2);border-radius:999px;background:var(--surf2);font-size:12px;font-weight:600;color:var(--tx);cursor:default}
+.share-dot.off{background:var(--line2)}
+/* Settings › Homestead's health: the checks that work are folded away until Show all. */
+.health-list:not(.show-all) .health-row:has(> .health-working){display:none}
+.health-shown{margin:0 0 6px}
+.share-notices{display:grid;gap:10px;margin-bottom:14px}
+.share-open{padding:0;color:var(--tx);font-weight:650;text-align:left}
+.sharetable tr.share-problem.bad>td:first-child{box-shadow:inset 3px 0 0 var(--crit)}
+.sharetable tr.share-problem.warn>td:first-child{box-shadow:inset 3px 0 0 var(--med)}
+@media(max-width:560px){.share-server{flex-wrap:wrap}.share-server>.actionbar{margin-left:17px}}
+/* A VM in trouble colours its row's edge, as an app's does; its name opens the details sidebar. */
+.vm-table tr.vm-problem.bad>td:first-child{box-shadow:inset 3px 0 0 var(--crit)}
+.vm-table tr.vm-problem.warn>td:first-child{box-shadow:inset 3px 0 0 var(--med)}
+/* On a phone each row is a card, and its first cell no longer starts at its edge,
+   so the coloured edge moves from that cell to the card, as Volumes and Containers do. */
+@media(max-width:560px){
+  .protect-table tr.protect-problem:is(.bad,.warn)>td:first-child,.schedules-table tr.protect-problem:is(.bad,.warn)>td:first-child,
+  .sharetable tr.share-problem:is(.bad,.warn)>td:first-child,.vm-table tr.vm-problem:is(.bad,.warn)>td:first-child{box-shadow:none}
+  .protect-table tr.protect-problem.bad,.schedules-table tr.protect-problem.bad,.sharetable tr.share-problem.bad,.vm-table tr.vm-problem.bad{box-shadow:inset 3px 0 0 var(--crit)}
+  .protect-table tr.protect-problem.warn,.schedules-table tr.protect-problem.warn,.sharetable tr.share-problem.warn,.vm-table tr.vm-problem.warn{box-shadow:inset 3px 0 0 var(--med)}
+}
+.vm-open{padding:0;color:var(--tx);font-weight:650;text-align:left;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vm-table .vm-state{margin-right:6px}
 .vm-table .vm-actions{flex-wrap:nowrap}
 .vm-iconbtn{padding-left:9px;padding-right:9px}.vm-iconbtn .btnicon{margin:0}
 @media(max-width:560px){.vm-grid{grid-template-columns:1fr}}
@@ -2293,7 +2424,19 @@ div.ipam-line.dim{display:block}
 
 .ui-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:1px;margin:0;border:1px solid var(--line);border-radius:13px;overflow:hidden;background:var(--line)}
 .ui-facts>div{padding:10px 13px;background:var(--surf)}
-.ui-facts dt{font-size:11.5px;color:var(--mut);margin-bottom:3px}
+.ui-facts dt{font-size:11.5px;color:var(--mut);margin-bottom:3px;display:flex;align-items:center;gap:6px}
+.ui-fact-icon{width:13px;height:13px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;opacity:.85}
+.about-grid span:has(>.ui-fact-icon){display:flex;align-items:center;gap:6px}
+.ui-facts.plain dt{display:block}
+.ui-activity{list-style:none;margin:0;padding:0;display:grid;gap:0;border:1px solid var(--line);border-radius:13px;overflow:hidden}
+.ui-activity li{display:grid;grid-template-columns:8px minmax(0,1fr) auto;gap:10px;align-items:start;padding:10px 13px;background:var(--surf);border-top:1px solid var(--line)}
+.ui-activity li:first-child{border-top:0}
+.ui-activity i{width:7px;height:7px;margin-top:6px;border-radius:50%;background:var(--line2)}
+.ui-activity li.warn i{background:var(--med)}.ui-activity li.bad i{background:var(--crit)}.ui-activity li.ok i{background:var(--ok)}
+.ui-activity b{display:block;font-size:13px;font-weight:600;color:var(--tx)}
+.ui-activity span{display:block;font-size:12px;color:var(--mut);overflow-wrap:anywhere}
+.ui-activity time{font-size:11.5px;color:var(--mut);white-space:nowrap}
+.ui-log{margin:0;padding:12px 14px;border:1px solid var(--line);border-radius:11px;background:#000;color:#e8e8ec;font:12px/1.55 "JetBrains Mono",ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto}
 .ui-facts dd{margin:0;font-size:13px;color:var(--tx);font-weight:600;overflow-wrap:anywhere}
 
 .ui-checklist,.ui-steps{list-style:none;margin:0;padding:0;display:grid;gap:2px}
@@ -2328,9 +2471,6 @@ div.ipam-line.dim{display:block}
 .ui-meter .now{left:0;background:rgba(255,255,255,.55);border-radius:5px 0 0 5px}
 .ui-meter .after{background:var(--ok)}
 .ui-meter.warn .after{background:var(--med)}.ui-meter.bad .after{background:var(--crit)}
-.wl-inline-detail .wl-detail-volumes{grid-column:1/-1}
-.wl-inline-detail .wl-detail-volumes .row{gap:6px;flex-wrap:wrap}
-.wl-inline-detail .wl-detail-released{grid-column:1/-1}
 .ui-meter .freed{background:repeating-linear-gradient(135deg,var(--crit) 0 3px,transparent 3px 6px);opacity:.8}
 .ui-meter .mark{position:absolute;top:-2px;bottom:-2px;width:2px;background:rgba(255,255,255,.35)}
 
@@ -3000,7 +3140,23 @@ html[data-theme="light"] .settings-nav button.on{background:rgba(0,0,0,.06)}
     font:650 13px "Inter Tight",sans-serif;padding:10px 12px;margin-bottom:12px;cursor:pointer}
 }
 /* Containers: the count and the group chips share the line under the tabs. */
-.phead>div:first-child:has(.wgroup-bar){display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;column-gap:16px;row-gap:8px;min-width:0}
+/* A tablet, between the phone toolbar and the one bar: a page with tabs puts
+   them on one line with its buttons, and its summary beside the list's
+   filters on the next, rather than giving each its own line. */
+@media (min-width:561px) and (max-width:900px){
+  /* A page with no tabs: its summary and its buttons share the line. */
+  .phead:not(:has(>div:first-child>.pagetabs)):has(>.page-actions){display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;column-gap:14px}
+  .phead:not(:has(>div:first-child>.pagetabs))>.page-actions{flex-wrap:nowrap}
+  .phead:has(>div:first-child>.pagetabs){display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:14px;row-gap:8px}
+  .phead:has(>div:first-child>.pagetabs)>div:first-child{display:contents}
+  .phead:has(>div:first-child>.pagetabs)>div:first-child>*{grid-column:1/-1}
+  .phead:has(>div:first-child>.pagetabs)>div:first-child>.pagetabs{grid-column:1;grid-row:1;min-width:0;max-width:100%;justify-self:start;margin:0}
+  .phead:has(>div:first-child>.pagetabs)>.page-actions{grid-column:2;grid-row:1;flex-wrap:nowrap;justify-self:end}
+  .phead:has(>div:first-child>.pagetabs):has(.wgroup-bar)>div:first-child>p{grid-column:1;grid-row:2}
+  .phead:has(>div:first-child>.pagetabs)>div:first-child>.wgroup-bar{grid-column:2;grid-row:2;justify-self:end}
+}
+/* The summary wraps beside the group chips rather than pushing them off the page. */
+.phead>div:first-child:has(.wgroup-bar){display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:16px;row-gap:8px;min-width:0}
 .phead>div:first-child:has(.wgroup-bar)>.pagetabs{grid-column:1/-1;justify-self:start;margin-bottom:2px}
 .phead .wgroup-bar{margin:0;justify-self:start;min-width:0}
 /* A header's actions stay on one line beside its title on the desktop. */
@@ -3257,15 +3413,13 @@ html[data-motion="off"] .iconbtn.setupbtn.pulse svg{animation:none}
 .wltable .wl-name{max-width:none;min-width:160px;width:27%}
 .wltable .wl-state-tags{gap:4px;flex-wrap:wrap}
 .wltable .wl-actions .actionbar{justify-content:flex-end;flex-wrap:nowrap}
-.wltable .wl-actions .actionbar>.btn{gap:0;min-width:30px;padding:4px 7px}
+.wltable .wl-actions .actionbar>.btn{gap:5px;min-width:30px;padding:4px 8px;white-space:nowrap}
+/* A narrow list keeps a row's main button as its icon, so the table fits; the
+   button keeps its name for screen readers, and the sidebar spells it out. */
+/* A row's labelled action shows its words; a narrow table shows its icon instead. */
+.btn[data-plain] .btnicon{display:none}
+@container container-rows (max-width:720px){.wltable .wl-actions .actionbar>.btn{font-size:0;gap:0;padding:4px 7px}.wltable .wl-actions .actionbar>.btn .btnicon{display:block;width:14px;height:14px}}
 .wltable .wl-actions .actionbar>.btn svg{width:14px;height:14px}
-.wltable tr.wl-expanded{background:var(--surf2)}
-.wltable .wl-detail-row>td{padding:0;white-space:normal}
-.wl-inline-detail{padding:12px 16px 16px;background:var(--surf2);border-bottom:1px solid var(--line)}
-.wl-inline-detail .about-grid{margin:0;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,2fr) minmax(0,.75fr)}
-.wl-inline-detail .workloadtree{margin:10px 0 0}
-.wl-detail-actions{display:none}
-.wl-detail-hardware{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
 .collection-mobile-head{display:none}
 html[data-theme="light"] .collection-mobile-summary .pillbtn.warn{color:#8a5200}
 html[data-theme="light"] .collection-mobile-summary .pillbtn.crit{color:#a1242a}
@@ -3348,25 +3502,23 @@ html[data-theme="light"] .collection-mobile-summary .pillbtn.crit{color:#a1242a}
   .tbl.stack.compact.wltable .wl-row>td{display:block;padding:0;min-width:0;width:auto;grid-column:auto;grid-row:auto;order:0;text-align:left}
   .tbl.stack.compact.wltable .wl-row>td::before{content:none}
   .tbl.stack.compact.wltable .wl-row>.wl-name{grid-area:name;min-width:0}
-  .tbl.stack.compact.wltable .wl-row>.wl-status{grid-area:status;text-align:right!important;align-self:start;padding-top:3px;max-width:86px}
+  .tbl.stack.compact.wltable .wl-row>.wl-status{grid-area:status;text-align:right!important;align-self:start;padding-top:3px;max-width:132px}
   .tbl.stack.compact.wltable .wl-state-tags{display:flex;justify-content:flex-end;gap:3px}
+  .tbl.stack.compact.wltable .wl-state-tags .ui-reason{flex:1 1 100%;text-align:right;line-height:1.35}
   .tbl.stack.compact.wltable .wl-row>.wl-cpu{grid-area:cpu;font-size:11.5px;line-height:1.4}
   .tbl.stack.compact.wltable .wl-row>.wl-ram{grid-area:ram;font-size:11.5px;line-height:1.4}
+  .tbl.stack.compact.wltable .wl-row>.wl-cpu,.tbl.stack.compact.wltable .wl-row>.wl-ram{white-space:nowrap}
+  .tbl.stack.compact.wltable .wl-state-tags .ui-chip{max-width:86px;overflow:hidden;text-overflow:ellipsis}
   .tbl.stack.compact.wltable .wl-row>.wl-cpu::before,.tbl.stack.compact.wltable .wl-row>.wl-ram::before{content:attr(data-label) " ";display:inline;font-size:11.5px;color:var(--mut);margin:0}
-  .tbl.stack.compact.wltable .wl-row>.wl-image,.tbl.stack.compact.wltable .wl-row>.wl-access,.tbl.stack.compact.wltable .wl-row>.wl-actions,
-  .tbl.stack.compact.wltable .wl-row>.wl-uptime,
+  .tbl.stack.compact.wltable .wl-row>.wl-access,.tbl.stack.compact.wltable .wl-row>.wl-actions,
   .tbl.stack.compact.wltable tr.wl-off>.wl-cpu,.tbl.stack.compact.wltable tr.wl-off>.wl-ram,.wltable .wl-row-meta{display:none}
-  .wltable .collection-disclosure .av{width:24px;height:24px;flex:0 0 24px}
-  .wltable .collection-disclosure .wtitle{font-size:13px}
-  .tbl.stack.compact.wltable tr.wl-detail-row{display:block;padding:0}
-  .tbl.stack.compact.wltable tr.wl-detail-row>td{display:block;padding:0;width:100%;text-align:left}
-  .tbl.stack.compact.wltable .wl-inline-detail{display:block;padding:10px 12px 12px}
-  .wl-inline-detail .about-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .wl-inline-detail .wl-detail-image,.wl-inline-detail .wl-detail-access{grid-column:1/-1}
+  .wltable .wl-open .av{width:24px;height:24px;flex:0 0 24px}
+  .wltable .wl-open .wtitle{font-size:13px}
+  .tbl.stack.compact.wltable tr.wl-problem>td:first-child{box-shadow:none}
+  .tbl.stack.compact.wltable tr.wl-problem.bad{box-shadow:inset 3px 0 0 var(--crit)}
+  .tbl.stack.compact.wltable tr.wl-problem.warn{box-shadow:inset 3px 0 0 var(--med)}
   .tbl.stack.compact.wltable .wl-name .wl-row-meta{display:none}
   .phead .seg.iconseg:not(.phone-keep){display:none}
-  .wl-detail-actions{display:block;margin-top:12px}
-  .wl-detail-actions .actionbar{justify-content:flex-end}
 }
 @media(max-width:350px){
   .collection-mobile-toolbar .list-options-label{display:none}
@@ -3620,6 +3772,9 @@ html[data-motion="off"] .meter>span,html[data-motion="off"] .ui-bar i{transition
 .ui-insight-row:last-child{border-bottom:0}.ui-insight-row>.ui-status-dot{margin:6px 0 0}.ui-insight-row>div:first-of-type{flex:1;min-width:0}
 .ui-insight-row b,.ui-insight-row small{display:block;overflow-wrap:anywhere}.ui-insight-row small{color:var(--mut);font-size:12px;margin-top:4px}
 .ui-insight-action{display:flex;align-items:flex-end;flex-direction:column;gap:6px}.ui-insight-action .btn{padding:5px 9px;font-size:12px}
+#pwaAlertsDialog .ui-insight-action{flex-direction:row;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+#pwaAlertsDialog .ui-insight-row{padding:9px 0}#pwaAlertsDialog .ui-insight-row small{margin-top:2px}
+#pwaAlertsDialog .alerts-group{margin-top:10px}
 .insight-summary{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:13px;font-weight:600;margin:10px 0}.insight-summary span{color:var(--mut);font-weight:400}
 .insight-widget{height:100%;min-width:0}.insight-widget .settings-card-head .btn{font-size:12px;padding:5px 8px}
 #clusterHealth{margin-bottom:var(--page-gap,14px)}
@@ -3817,6 +3972,9 @@ html:has(#modal:not(.hidden)) .backtop:not(.dialog-backtop),html:has(.askdlg) .b
 .answer-modes{display:grid;gap:8px}
 .answer-mode{display:flex;gap:10px;align-items:flex-start;cursor:pointer}
 .answer-mode input{margin-top:3px;flex:none}.answer-mode>span{display:grid;gap:1px}
+.answer-modes.boxed{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+.answer-modes.boxed .answer-mode{border:1px solid var(--line2);border-radius:var(--r);padding:10px 12px}
+.answer-modes.boxed .answer-mode:has(input:checked){border-color:var(--focus);box-shadow:inset 0 0 0 1px var(--focus)}
 .answer-path{margin-left:26px}
 /* A VM's logo beside its name in rows. */
 .tbl td.cell-name>.vm-name-cell,.tbl.stack.compact td.cell-name>.vm-name-cell{display:flex;align-items:center;gap:10px;min-width:0}
@@ -3878,11 +4036,6 @@ html:has(#modal:not(.hidden)) .backtop:not(.dialog-backtop),html:has(.askdlg) .b
   background:var(--surf2);color:var(--tx);box-shadow:0 10px 30px rgba(0,0,0,.45);font-size:13.5px;max-width:calc(100vw - 32px)}
 
 /* Filling up: the storage forecast on Volumes (views-storage-volumes.js). */
-.forecast-card{margin-bottom:14px}.forecast-list{display:grid;gap:8px;margin-top:10px}
-.forecast-row{display:flex;align-items:center;gap:12px;min-width:0}.forecast-row .ui-chip{flex:none}
-.forecast-name{display:grid;min-width:0}.forecast-name b,.forecast-name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.forecast-empty{margin-top:8px}.forecast-tag{justify-self:start;align-self:flex-start;width:max-content;max-width:100%}
-@media (max-width:560px){.forecast-row{align-items:flex-start;flex-direction:column;gap:4px}.forecast-name span{white-space:normal}}
 
 /* Change history (changes.js). */
 .history-list{display:grid;gap:10px;max-height:min(60vh,560px);overflow:auto}
@@ -4119,3 +4272,93 @@ button.a2port{font-family:inherit;line-height:inherit}
 .week-clashes{margin:6px 0}
 .week-clashes li{overflow-wrap:anywhere}
 .week-summary .ui-help{margin-top:4px}
+/* One bar (design.md): on a computer the page's title, its tabs and its main
+   actions share the top bar; the breadcrumb goes, and the cluster switch moves
+   under the brand. A phone keeps its own layout. */
+.pagebar{display:none}
+@media (min-width:901px){
+  #crumb{display:none}
+  .topleft>div:not(.pagebar){display:flex;align-items:center}
+  .pagebar:not([hidden]){display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 auto}
+  .pagebar .pagetabs{margin:0}
+  .pagebar .page-actions{margin-left:auto;flex-wrap:nowrap}
+  .searchwrap{width:230px;flex:0 0 230px}
+  .searchwrap .search{min-width:0;width:100%}
+  .whoami .nm,.whoami .rolechip{display:none}
+  .fleet-slot:not(:empty){margin-top:6px}
+}
+/* The details sidebar (design.md): everything about one row, at the right,
+   over the list; a sheet from the bottom on a phone. It is above the page,
+   its bars and popovers, and below what it opens: dialogs (70), ⋯ menus (75)
+   and toasts (80). */
+.details-panel{width:min(500px,94vw);display:flex;flex-direction:column;overflow:hidden;z-index:65;background:rgba(15,15,17,.97)}
+.details-scrim{position:fixed;inset:0;z-index:64;background:rgba(0,0,0,.45)}
+.details-scrim[hidden]{display:none}
+.details-hd{height:auto;padding:16px 20px;gap:12px}
+.details-title{display:flex;align-items:center;gap:12px;min-width:0}
+.details-title h3{overflow-wrap:anywhere}
+.details-body{padding:16px 20px 28px;display:flex;flex-direction:column;gap:16px;overflow-y:auto;flex:1 1 auto;min-height:0}
+/* The tabs span the sidebar, as in the mockup: one rounded bar. */
+.details-tabs{align-self:stretch;flex-wrap:wrap}
+.details-tabs button{border:0;background:transparent;color:var(--mut);font:inherit;font-weight:600;padding:6px 14px;border-radius:10px;cursor:pointer}
+.details-tabs button.on{background:var(--tx);color:#000}
+.details-tab{display:flex;flex-direction:column;gap:16px;min-width:0}
+/* A narrow sidebar lets its buttons and ⋯ take a second line rather than run
+   off it. The buttons are words alone, the first the main one, and ⋯ is at the right. */
+.details-actions .actionbar{flex-wrap:wrap;row-gap:6px;width:100%}
+.details-actions .actionbar>.btn{padding:8px 14px;font-size:13px}
+.details-actions .actionmenu{margin-left:auto}
+.details-actions .actionmenu>summary{padding:8px 12px}
+.details-reading{display:flex;align-items:center;gap:8px;padding:6px 0}
+.details-foot .actionbar{flex-wrap:wrap;row-gap:6px}
+.details-space{display:grid;gap:9px}
+.details-space .ui-meter{height:6px}
+.details-address{color:var(--tx);text-align:left;font-weight:600}
+.details-tab .ui-section h4{font-size:13.5px}
+.details-tab .snapshot-timeline{margin:0}
+/* A short list of records (UI.list): a title and a line, its chip and actions. */
+.ui-list{display:grid;border:1px solid var(--line);border-radius:13px;overflow:hidden}
+.ui-list-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:10px;align-items:center;padding:10px 13px;background:var(--surf);border-top:1px solid var(--line)}
+.ui-list-row:first-child{border-top:0}
+.ui-list-main{display:grid;gap:2px;min-width:0}
+.ui-list-main b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.details-tabs button{font-size:13px}
+.details-tab .wl-detail-more{margin:0;grid-template-columns:minmax(0,1fr)}
+.details-tab .workloadtree{margin:0}
+.details-tab .ui-facts .waccess,.details-tab .ui-facts .row{gap:6px;flex-wrap:wrap}
+.ui-card-answer{display:flex;width:100%}
+body.details-open{overflow:hidden}
+html[data-motion="off"] .details-panel{transition:none}
+@media(prefers-reduced-motion:reduce){.details-panel{transition:none}}
+@media (max-width:600px){
+  .details-panel{top:auto;width:100%;height:86vh;border-left:0;border-top:1px solid var(--line2);border-radius:22px 22px 0 0;transform:translateY(100%)}
+  .details-panel.open{transform:none}
+  .details-hd::before{content:"";position:absolute;top:7px;left:50%;width:44px;height:5px;margin-left:-22px;border-radius:9px;background:var(--line2)}
+  /* Four tabs on one line: tighter, and they scroll sideways rather than wrap. */
+  .details-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+  .details-tabs button{padding:6px 10px;white-space:nowrap}
+}
+/* Hover cards (design.md): the card a hover, focus or tap on a status, a figure
+   or a name shows, on the same surface as the ⋯ menus. Unlike a tooltip it
+   takes the pointer, so its link can be clicked. */
+.uicard{position:fixed;z-index:10000;width:min(320px,calc(100vw - 20px));padding:13px 14px 11px;border:1px solid var(--line2);border-radius:12px;
+  background:rgba(20,20,23,.98);box-shadow:0 16px 45px rgba(0,0,0,.6);backdrop-filter:blur(20px);color:var(--tx);font-size:12.5px;line-height:1.45}
+.uicard[hidden]{display:none}
+/* On a phone, a press and hold on a name shows its card, not a text selection or the browser's menu. */
+@media(hover:none){[data-card]{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}}
+.ui-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:9px}
+.ui-card-head b{font-size:13.5px}
+.ui-card-chart{margin:2px 0 9px}
+.ui-spark{display:block;width:100%;height:54px}
+.ui-spark .area{fill:color-mix(in srgb,var(--tx) 8%,transparent)}
+.ui-spark .line{fill:none;stroke:var(--tx);stroke-width:1.6}
+.ui-spark .project,.ui-spark .limit{fill:none;stroke:var(--med);stroke-width:1.4;stroke-dasharray:4 4}
+.ui-spark circle{fill:var(--tx)}
+.ui-card-strip{display:grid;width:100%;margin-top:6px}
+.ui-card-rows{display:grid;gap:5px;margin:0}
+.ui-card-rows>div{display:flex;justify-content:space-between;gap:12px}
+.ui-card-rows dt{display:flex;align-items:center;gap:6px;color:var(--mut)}
+.ui-card-rows dd{margin:0;text-align:right;overflow-wrap:anywhere}
+.ui-card-link{margin-top:10px;padding-top:9px;border-top:1px solid var(--line)}
+.ui-card-link .linkish{font-weight:600}
+[data-card]{cursor:default}

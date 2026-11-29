@@ -138,6 +138,9 @@ import homestead_operations as OPS
 import homestead_platform as PLATFORM
 from rebind import keep_bound
 from fakes.kube import Kube
+import homestead_lifecycle as L
+
+REAL_SET_CORDON = NODE_ACTIONS.set_cordon
 
 
 class Hostrun:
@@ -406,6 +409,21 @@ class JobTests(PlanBase):
         self.assertEqual("Make app-1 a server", self.host.changes[launch[0]], "the reinstall takes the host's lease")
         self.assertEqual({""}, {c for i, c in enumerate(self.host.changes) if i != launch[0]}, "reads take none")
 
+    def test_the_promote_cordon_keeps_other_jobs_marks(self):
+        # As on dev: only the upgrade's mark goes. Another job holding the host
+        # (a V2 clean-up, a cluster shutdown) keeps its mark, so its own end
+        # still finds it; only a person's Cordon on the Hosts page clears them.
+        marks = {"homestead.io/cordoned-by": "op-3", "homestead.io/cluster-shutdown": "run-42", "homestead.io/upgrade-cordon": "op-7"}
+        self.cluster.edit("app-1", lambda n: n["metadata"].setdefault("annotations", {}).update(marks))
+        with mock.patch.object(NODE_ACTIONS, "set_cordon", REAL_SET_CORDON), mock.patch.object(L, "ksend", K.ksend), \
+                mock.patch.object(L, "_bust", lambda *keys: None):
+            self.started()
+        node = self.cluster.kube.object("/api/v1/nodes/app-1")
+        self.assertTrue(node["spec"]["unschedulable"])
+        annotations = node["metadata"].get("annotations") or {}
+        self.assertEqual({"homestead.io/cordoned-by": "op-3", "homestead.io/cluster-shutdown": "run-42"},
+                         {k: v for k, v in annotations.items() if k in marks})
+
     def test_token_never_stored_or_reported(self):
         item = self.started()
         import json as _json
@@ -460,8 +478,10 @@ class JobTests(PlanBase):
 
     def test_running_follows_the_unit(self):
         item, result = self.run_with("[INFO]  Starting k3s\n")
-        self.assertEqual("running", result[0])
-        self.assertIn("Starting k3s", result[2])
+        self.assertEqual(("running", "Reinstalling k3s on app-1. Its latest output is in the job's Log."),
+                         (result[0], result[2]))
+        self.assertEqual(["[INFO] Starting k3s"], [step["m"] for step in item["history"] if step.get("output")],
+                         "the host's line goes to the job's Log, not to the job list")
 
     def test_running_unreachable_is_running_then_fails_after_limit(self):
         def boom(node, script):
@@ -473,11 +493,13 @@ class JobTests(PlanBase):
         self.assertIn(PROMOTE.LOG, result[2])
 
     def test_running_failure_message_has_rejoin(self):
-        _, result = self.run_with("CODE 1\ncurl: (6) Could not resolve host\n")
+        item, result = self.run_with("CODE 1\ncurl: (6) Could not resolve host\n")
         self.assertEqual("failed", result[0])
         self.assertIn("AGENT-JOIN-CMD", result[2])
-        self.assertIn("code 1", result[2])
+        self.assertIn("The reinstall on app-1 stopped with code 1. Its last output is in the job's Log.", result[2])
         self.assertNotIn("k3s is stopped", result[2])
+        self.assertNotIn("Could not resolve host", result[2])
+        self.assertEqual(["curl: (6) Could not resolve host"], [step["m"] for step in item["history"] if step.get("output")])
 
     def test_running_code_10_is_the_node_password(self):
         _, result = self.run_with("CODE 10\n")

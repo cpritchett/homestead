@@ -30,17 +30,18 @@ async function viewVMs() {
   STATE.data.vms = vms;
   const q = STATE.q.toLowerCase();
   const rows = vms.filter(v => !q || [v.name, v.ns, v.os, v.ip, v.node, v.description].join(" ").toLowerCase().includes(q));
-  const running = vms.filter(v => v.status === "Running").length;
   const layout = viewLayout("vms");
   const items = [{ label: "Image store", icon: "store", run: "vmStore()", tip: "Cloud images from their publishers, such as Ubuntu, Debian, Fedora and Rocky, to create VMs from." },
     { label: "ISO library", icon: "disk", run: "vmIsoLibrary()", tip: "ISO images from folders on the network shares, for VM CD-ROM drives." },
     { label: "New k3s cluster", icon: "plus", run: "k3sCluster()", need: "operator", tip: "Create a k3s cluster from VMs on this cluster, each with its own address." },
     { label: "Power schedules", icon: "clock", run: "schedulesOverview()", tip: "Apps and VMs that stop and start on a schedule." }];
   const create = '<button class="btn pri" data-need="operator" onclick="vmNew()">＋ New VM</button>';
-  paint(`<div class="vms-page collection-page" data-collection="vms">${UI.pageHeader(`Virtual machines`, `${vms.length} VM${vms.length === 1 ? "" : "s"} · ${running} running · ${STATE.platform?.harvester === false ? `KubeVirt on ${esc(platformName(STATE.platform))}${STATE.platform.cdi ? "" : " · no CDI"}` : "KubeVirt on Harvester"}${metricsNotice(vms)}`, `${layoutSwitch("vms", "viewVMs")}
-      ${moreMenu(items)}${create}`)}
-    ${UI.collectionHeader(`<span class="collection-mobile-scope">All VMs</span>${vmListOptions(layout, items)}${create}`, `<span>${rows.length} VM${rows.length === 1 ? "" : "s"} · ${rows.filter(v => v.status === "Running").length} running</span>
-        ${STATE.platform?.harvester === false && !STATE.platform.cdi ? UI.chip("No CDI", "warn", { size: "slim" }) : ""}`)}
+  // The layout is a choice in ⋯, as on Containers: the summary line stands alone.
+  const layoutItem = { label: layout === "rows" ? "Show as cards" : "Show as rows", icon: layout === "rows" ? "dash" : "list",
+    run: `setViewLayout('vms','viewVMs',${jsq(layout === "rows" ? "cards" : "rows")})` };
+  const summary = vmSummary(rows, { q });
+  paint(`<div class="vms-page collection-page" data-collection="vms">${UI.pageHeader(`Virtual machines`, `${summary}${metricsNotice(vms)}`, `${moreMenu([layoutItem, ...items])}${create}`)}
+    ${UI.collectionHeader(`<span class="collection-mobile-scope">All VMs</span>${vmListOptions(layout, items)}${create}`, `<span>${summary}</span>`)}
     ${uptimeUnreadNote()}
     ${!rows.length ? `<div class="empty">${q ? "Nothing matches that search." : "No virtual machines yet. Create one to get started."}</div>`
       : layout === "rows" ? vmTable(rows) : `<div class="vm-grid">${rows.map(vmCard).join("")}</div>`}</div>`);
@@ -62,12 +63,56 @@ window.vmListLayout = select => {
 /* ---------------- the image store ----------------
    Cloud images from the people who make them. On Harvester one is kept as a
    Harvester image and can keep itself current; elsewhere a VM always starts
-   from the publisher's newest build. */
+   from the publisher's newest build.
+   While a download runs, a poll (UI.poll, #1406) reads the store every 5 s
+   and repaints only the two lists, so the filter box and the rest of the
+   dialog stay as they are. It reads nothing in a hidden tab, gives up on a
+   read with no answer after 30 s, and stops when the dialog closes. A failed
+   read shows the error with Try again and ends it, as it did before. */
+let VM_STORE_POLL = null;
+const vmStoreDownloading = s => [...s.images.flatMap(r => r.versions), ...(s.own || [])].some(v => !v.ready && !v.failed);
+const vmStoreFailed = (e, check) => { $("#mbody").innerHTML = UI.error(e, { retry: `vmStore(${check ? "true" : "false"})`, dialog: true }); };
+/* The dialog around the lists: drawn once per opening, so a poll leaves the filter box alone. */
+const vmStoreFrame = s => `
+    <p class="small" style="margin-top:0">Publisher images for <b>${esc(s.arch)}</b> hosts. ${tip("Cloud-init sets the password for the user shown and expands the image to the size of the VM disk.")}</p>
+    ${s.harvester ? `${UI.more("Image downloads and updates", "Kept images are downloaded once and copied for each VM. Automatic updates check twice a day. Older builds are removed only when no disk was made from them.")}` : `<div class="note">${esc(s.note)}</div>`}
+    <div id="vmStoreOwn"></div>
+    <div class="between" style="margin-top:14px;gap:10px;flex-wrap:wrap"><div class="sec" style="margin:0">From their publishers</div>
+      <input id="vmStoreFilter" type="search" aria-label="Filter images" placeholder="Filter: minimal, debian, lvm..." value="${esc(STATE.vmStoreFilter || "")}"
+        oninput="STATE.vmStoreFilter=this.value; clearTimeout(window.__vsf); window.__vsf=setTimeout(() => vmStore(), 250)" style="max-width:260px"></div>
+    <div id="vmStoreRows" class="card flat pad0" style="margin-top:8px"></div>
+    <div class="row between" style="margin-top:12px;flex-wrap:wrap;gap:8px">
+      <span class="dim xs">Import a disk image under <a class="linkish" onclick="closeModal();go('import')">Import</a>.</span>
+      ${s.harvester ? `<button class="btn sm" data-need="admin" onclick="vmStoreRefresh()">${icon("refresh")}Check for newer builds</button>` : ""}</div>`;
 window.vmStore = async (check = false) => {
+  VM_STORE_POLL?.stop(); VM_STORE_POLL = null;
   if (!$("#mbody") || $("#modal").classList.contains("hidden")) modal("Image store", '<div class="empty"><span class="spin2"></span>asking the publishers</div>', true);
   let s;
-  try { s = await api("/api/vm/store" + (check ? "?check=1" : "")); } catch (e) { $("#mbody").innerHTML = UI.error(e, { retry: `vmStore(${check ? "true" : "false"})`, dialog: true }); return; }
+  try { s = await api("/api/vm/store" + (check ? "?check=1" : "")); } catch (e) { vmStoreFailed(e, check); return; }
   STATE.data.vmStore = s;
+  const filter = (STATE.vmStoreFilter || "").toLowerCase();
+  $("#mbody").innerHTML = vmStoreFrame(s);
+  vmStoreList(s);
+  const box = $("#vmStoreFilter");
+  if (box && filter) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
+  if (!vmStoreDownloading(s)) return;
+  VM_STORE_POLL?.stop();
+  const poll = VM_STORE_POLL = UI.poll(async signal => {
+    if (poll !== VM_STORE_POLL || $("#mtitle")?.textContent !== "Image store" || !$("#vmStoreRows")) return false;
+    let next;
+    try { next = await api("/api/vm/store", { signal }); }
+    catch (e) {
+      if (UI.pollCancelled(signal) || poll !== VM_STORE_POLL) return false;
+      poll.stop(); vmStoreFailed(e, false); return false;
+    }
+    if (UI.pollCancelled(signal) || poll !== VM_STORE_POLL || !$("#vmStoreRows")) return false;
+    STATE.data.vmStore = next;
+    vmStoreList(next);
+    return vmStoreDownloading(next);
+  }, 5000, { later: true });
+};
+/* The two lists of the store: the images on this cluster and the publishers' images, filtered. */
+function vmStoreList(s) {
   const mb = bytes => bytes ? (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GiB` : `${Math.round(bytes / 1024 ** 2)} MiB`) : "—";
   const day = t => t ? fmtDay(t) : "";
   const state = r => {
@@ -92,21 +137,15 @@ window.vmStore = async (check = false) => {
   const distros = [...new Set(rows.map(r => r.distro))];
   const filter = (STATE.vmStoreFilter || "").toLowerCase();
   const shown = rows.filter(r => !filter || `${r.distro} ${r.name} ${r.variant} ${r.about}`.toLowerCase().includes(filter));
-  $("#mbody").innerHTML = `
-    <p class="small" style="margin-top:0">Publisher images for <b>${esc(s.arch)}</b> hosts. ${tip("Cloud-init sets the password for the user shown and expands the image to the size of the VM disk.")}</p>
-    ${s.harvester ? `${UI.more("Image downloads and updates", "Kept images are downloaded once and copied for each VM. Automatic updates check twice a day. Older builds are removed only when no disk was made from them.")}` : `<div class="note">${esc(s.note)}</div>`}
-    ${(s.own || []).length ? `<div class="sec">Images on this cluster</div>
+  $("#vmStoreOwn").innerHTML = (s.own || []).length ? `<div class="sec">Images on this cluster</div>
       <div class="card flat pad0"><div class="tblwrap"><table class="tbl stack dense"><thead><tr><th>Image</th><th>From</th><th>Size</th><th></th></tr></thead><tbody>
       ${s.own.map(o => `<tr><td><b>${esc(o.display)}</b><div class="dim xs mono">${esc(o.image)}</div></td>
         <td class="small" data-label="From">${esc(o.from)}${o.created ? `<div class="dim xs">${esc(day(o.created))}</div>` : ""}</td>
         <td class="mono small" data-label="Size">${o.ready ? `${o.size_gb} GiB` : o.failed ? UI.chip("failed", "bad", { size: "slim" }) : UI.chip(`${Math.round(o.progress || 0)}%`, "warn", { size: "slim" })}</td>
         <td data-actions>${actionBar([o.ready ? { label: "New VM", run: `vmStoreNew(${jsq("image:" + o.image)})`, need: "operator", pri: true } : null,
           { label: "Image cache", run: "closeModal();go('images')", tip: "Sizes, copies and deletion are on the Image cache page." }])}</td></tr>`).join("")}
-      </tbody></table></div></div>` : ""}
-    <div class="between" style="margin-top:14px;gap:10px;flex-wrap:wrap"><div class="sec" style="margin:0">From their publishers</div>
-      <input id="vmStoreFilter" type="search" aria-label="Filter images" placeholder="Filter: minimal, debian, lvm..." value="${esc(STATE.vmStoreFilter || "")}"
-        oninput="STATE.vmStoreFilter=this.value; clearTimeout(window.__vsf); window.__vsf=setTimeout(() => vmStore(), 250)" style="max-width:260px"></div>
-    <div class="card flat pad0" style="margin-top:8px"><div class="tblwrap"><table class="tbl stack dense vmstore"><thead><tr>
+      </tbody></table></div></div>` : "";
+  $("#vmStoreRows").innerHTML = `<div class="tblwrap"><table class="tbl stack dense vmstore"><thead><tr>
       <th>Image</th><th>Variant</th><th>Download</th><th>Sign in as</th>${s.harvester ? "<th>Here</th>" : ""}<th></th></tr></thead>
       ${distros.map(d => {
         const group = shown.filter(r => r.distro === d);
@@ -116,19 +155,9 @@ window.vmStore = async (check = false) => {
             <td class="mono small" data-label="Download">${mb(r.size)}</td>
             <td class="mono small" data-label="Sign in as">${esc(r.user)}</td>
             ${s.harvester ? `<td data-label="Here">${state(r)}${current(r)}</td>` : ""}<td data-actions>${actions(r)}</td></tr>`).join("")}</tbody>` : "";
-      }).join("") || `<tbody><tr><td colspan="6" class="empty">Nothing matches that filter.</td></tr></tbody>`}</table></div></div>
-    <div class="row between" style="margin-top:12px;flex-wrap:wrap;gap:8px">
-      <span class="dim xs">Import a disk image under <a class="linkish" onclick="closeModal();go('import')">Import</a>.</span>
-      ${s.harvester ? `<button class="btn sm" data-need="admin" onclick="vmStoreRefresh()">${icon("refresh")}Check for newer builds</button>` : ""}</div>`;
+      }).join("") || `<tbody><tr><td colspan="6" class="empty">Nothing matches that filter.</td></tr></tbody>`}</table></div>`;
   if (window.applyRole) applyRole();
-  const box = $("#vmStoreFilter");
-  if (box && filter) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
-  // Downloads under way: follow them.
-  if ([...s.images.flatMap(r => r.versions), ...(s.own || [])].some(v => !v.ready && !v.failed)) {
-    clearTimeout(window.__vmStoreTimer);
-    window.__vmStoreTimer = setTimeout(() => { if ($("#mtitle")?.textContent === "Image store") vmStore(); }, 5000);
-  }
-};
+}
 const vmStorePost = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 window.vmStoreKeep = async id => {
   try { toast((await vmStorePost("/api/vm/store/keep", { id, auto: true })).detail, "ok"); vmStore(); }
@@ -168,7 +197,7 @@ function vmSpecs(v) {
 /* Its addresses, whole: the first, and how many more. Stopped, it has none. */
 function vmAddress(v, withNetwork = true) {
   const ips = v.ips?.length ? v.ips : v.ip ? [v.ip] : [];
-  if (!ips.length) return `<span class="dim">${v.running ? "no address reported yet" : "no address while stopped"}</span>`;
+  if (!ips.length) return `<span class="dim">${v.running ? "No address reported yet" : "No address while shut down"}</span>`;
   return `<span class="mono vm-ip">${esc(ips[0])}</span>
     <button class="iconbtn vm-copy" type="button" title="Copy ${esc(ips[0])}" onclick="event.stopPropagation();ipamCopy(${jsq(ips[0])})">${icon("copy")}</button>
     ${ips.length > 1 ? UI.chip(`+${ips.length - 1}`, "neutral", { tip: ips.slice(1).join(", ") }) : ""}
@@ -196,30 +225,10 @@ function vmUsage(v) {
 }
 const vmClusterTag = v => v.cluster ? `<span class="tag cluster-tag" data-tip="A VM of the k3s cluster ${esc(v.cluster)}, made here">${esc(v.cluster)}${v.cluster_role ? ` · ${esc(v.cluster_role)}` : ""}</span>` : "";
 
-function vmActions(v, compact = false) {
-  // One power action beside Console, as a container card has Logs; the rest
-  // are in ⋯, the shared action bar, named for this VM (#487).
-  const ns = jsq(v.ns), name = jsq(v.name), run = a => `vmPower(${ns},${name},${jsq(a)})`;
-  const main = v.actions.filter(a => ["start", "stop", "restart", "unpause"].includes(a));
-  const words = a => a === "stop" && v.stop_retries ? ["Stop retries", "power", "Stop retrying the start, and keep the VM off until it is started."] : VM_ACTIONS[a];
-  const power = a => ({ label: words(a)[0], icon: words(a)[1], tip: words(a)[2], run: run(a), need: "operator", pri: a === "start" });
-  const console = v.actions.includes("console");
-  return actionBar([
-    main[0] && power(main[0]),
-    console && { label: "Console", icon: "console", run: `vmConsole(${ns},${name})`, need: "operator", tip: "Console" },
-    { label: "Details", icon: "list", run: `vmOpen(${ns},${name})` },
-    ...main.slice(1).map(power),
-    { label: "Edit", icon: "edit", run: `vmEdit(${ns},${name})`, need: "operator" },
-    { label: "Logo", icon: "logo", run: `vmLogo(${ns},${name})`, need: "operator" },
-    { label: "Monitoring", icon: "pulse", run: `vmMonitoring(${ns},${name})` },
-    { label: "Schedule", icon: "clock", run: `vmSchedule(${ns},${name})`, need: "operator" },
-    v.actions.includes("pause") && { label: "Pause", icon: "pause", run: run("pause"), need: "operator" },
-    v.actions.includes("migrate") && { label: "Move to another host", icon: "move", run: `vmMove(${ns},${name})`, need: "operator" },
-    FLEET.view?.linked && { label: "Move to cluster", icon: "move", run: `moveToCluster('vm',${name},${jsq(v.site?.handle || "")},'move',${ns})`, need: "admin", tip: "Move this VM and its disks to another linked cluster." },
-    FLEET.view?.linked && { label: "Copy to cluster", icon: "copy", run: `moveToCluster('vm',${name},${jsq(v.site?.handle || "")},'copy',${ns})`, need: "admin", tip: "Create a stopped copy of this VM on another linked cluster and keep the original." },
-    v.actions.includes("force-stop") && { label: "Force off", icon: "plug", run: run("force-stop"), need: "operator", danger: true, tip: VM_ACTIONS["force-stop"][2] },
-    { label: "Delete", icon: "trash", run: `vmDelete(${ns},${name})`, need: "admin", danger: true },
-  ], { shown: (main.length ? 1 : 0) + (console ? 1 : 0), label: `More actions for ${v.name}`, iconOnly: compact });
+function vmActions(v) {
+  // The labelled button shows its words alone (style.css .btn[data-plain]).
+  const items = vmActionItems(v), main = vmMainAction(v, items), label = `More actions for ${v.name}`;
+  return main ? actionBar([{ ...main, plain: true }, ...items.filter(i => i !== main)], { shown: 1, label }) : actionBar(items, { shown: 0, label });
 }
 
 /* The same VMs as rows: everything a card says, one VM a line. */
@@ -232,20 +241,17 @@ function vmAvatar(v, cls = "") {
 
 function vmTable(rows) {
   return `<div class="card flat pad0"><div class="tblwrap"><table class="tbl stack compact vm-table" data-sort="vms" data-sort-controls="vms"><thead><tr>
-    <th>VM</th><th>Status</th><th>Address</th><th>CPU</th><th>RAM</th><th>Disk IO</th><th data-nosort></th></tr></thead><tbody>
-    ${rows.map(v => `<tr class="clickable"${clusterAttr(v)} onclick="if(!event.target.closest('button,details,a'))vmOpen(${jsq(v.ns)},${jsq(v.name)})">
-      <td class="cell-name" data-sort="${esc(v.name)}"><div class="vm-name-cell">${vmAvatar(v)}<div class="vm-name-text"><b title="${esc(v.name)}">${esc(v.name)}</b>
+    <th>VM</th><th>Status</th><th>Address</th><th>CPU</th><th>Memory</th><th data-nosort></th></tr></thead><tbody>
+    ${rows.map(v => { const p = vmProblem(v), key = vmKey(v); return `<tr class="clickable${p ? ` vm-problem ${p.tone}` : ""}"${clusterAttr(v)} onclick="if(!event.target.closest('button,details,a'))openDetails('vm',${jsq(key)})">
+      <td class="cell-name" data-sort="${esc(v.name)}"><div class="vm-name-cell">${vmAvatar(v)}<div class="vm-name-text"><button type="button" class="linkish vm-open" title="${esc(v.name)}" onclick="openDetails('vm',${jsq(key)})">${esc(v.name)}</button>
         ${clusterTag(v) || vmClusterTag(v) ? `<div class="row vm-tags">${clusterTag(v)}${vmClusterTag(v)}</div>` : ""}
         <div class="dim xs vm-sub">${esc([v.ns, v.os, v.node ? `on ${v.node}` : ""].filter(Boolean).join(" · "))}</div></div></div></td>
-      <td data-label="Status" data-status data-sort="${esc(v.status)}">${UI.chip(v.status, vmTone(v.status), { tip: v.problem || "" })}${answerTag(v, true)}${scheduleTag(v)}
-        ${v.restart_required ? '<div class="dim xs">restart to apply changes</div>' : ""}
-        ${(v.filling || []).length ? `<div class="dim xs">${esc(VM_FILL_WORDS[v.filling[0].phase] || v.filling[0].phase)}${v.filling[0].progress != null ? ` · ${v.filling[0].progress.toFixed(0)}%` : ""}</div>` : ""}</td>
-      <td data-label="Address" class="nowrap" data-sort="${esc((v.ips || [])[0] || "")}"><div class="vm-addr">${vmAddress(v, false)}</div>
+      <td data-label="Status" data-status data-sort="${esc(v.status)}">${vmStatusWords(v)}</td>
+      <td data-label="Address" class="nowrap" data-sort="${esc((v.ips || [])[0] || "")}"><div class="vm-addr" data-card="vm-address|${esc(key)}">${vmAddress(v, false)}</div>
         ${v.network ? `<div class="dim xs">${esc(v.network)}</div>` : ""}</td>
-      <td data-label="CPU" class="nowrap vm-cell-use" data-sort="${v.usage?.cpu_pct ?? -1}">${v.usage?.cpu_pct != null ? `${meter(v.usage.cpu_pct, "", "cpu")}<div class="dim xs mono">${v.usage.cpu_pct}% of ${v.cores}</div>` : `<span class="dim xs">${v.cores} vCPU${v.cores === 1 ? "" : "s"}</span>`}</td>
-      <td data-label="RAM" class="nowrap vm-cell-use" data-sort="${v.usage?.mem_pct ?? -1}">${v.usage?.mem_pct != null ? `${meter(v.usage.mem_pct, "", "memory")}<div class="dim xs mono">${vmBytes(v.usage.mem)} of ${esc(v.memory)}</div>` : `<span class="dim xs">${esc(v.memory || "—")}</span>`}</td>
-      <td data-label="Disk IO" data-sm-hide class="nowrap small" data-sort="${(v.usage?.read_bps || 0) + (v.usage?.write_bps || 0)}">${v.running ? vmIo(v.usage) : '<span class="dim">—</span>'}</td>
-      <td class="nowrap" data-actions><div class="row vm-actions" style="justify-content:flex-end">${vmActions(v, true)}</div></td></tr>`).join("")}
+      <td data-label="CPU" class="nowrap vm-cell-use" data-card="vm-usage|${esc(key)}" data-sort="${v.usage?.cpu_pct ?? -1}">${v.usage?.cpu_pct != null ? `${meter(v.usage.cpu_pct, "", "cpu")}<div class="dim xs mono">${v.usage.cpu_pct}% of ${v.cores}</div>` : `<span class="dim xs">${v.cores} vCPU${v.cores === 1 ? "" : "s"}</span>`}</td>
+      <td data-label="Memory" class="nowrap vm-cell-use" data-card="vm-usage|${esc(key)}" data-sort="${v.usage?.mem_pct ?? -1}">${v.usage?.mem_pct != null ? `${meter(v.usage.mem_pct, "", "memory")}<div class="dim xs mono">${vmBytes(v.usage.mem)} of ${esc(v.memory)}</div>` : `<span class="dim xs">${esc(v.memory || "—")}</span>`}</td>
+      <td class="nowrap" data-actions><div class="row vm-actions" style="justify-content:flex-end">${vmActions(v)}</div></td></tr>`; }).join("")}
     </tbody></table></div></div>`;
 }
 window.viewVMs = viewVMs;
@@ -289,7 +295,7 @@ function vmCard(v) {
   const sub = [v.ns, v.os, v.cluster ? `${v.cluster}${v.cluster_role ? ` ${v.cluster_role}` : ""}` : ""].filter(Boolean).join(" · ");
   return `<div class="card flat vm-card vm-${vmTone(v.status)}"${clusterAttr(v)}>
     <div class="between vm-head">
-      <a class="vm-title" onclick="vmOpen(${jsq(v.ns)},${jsq(v.name)})">${vmAvatar(v)}
+      <a class="vm-title" onclick="openDetails('vm',${jsq(vmKey(v))})">${vmAvatar(v)}
         <div class="vm-name"><b title="${esc(v.description || v.name)}">${esc(v.name)}</b><div class="dim xs" title="${esc(sub)}">${esc(sub)}</div></div></a>
       <span class="row nowrap" style="gap:6px">${clusterTag(v)}${UI.chip(v.status, vmTone(v.status), { tip: v.problem || "" })}</span></div>
     ${v.problem ? `${UI.callout("bad", "", `${esc(v.problem)}`, { className: "vm-problem" })}` : ""}

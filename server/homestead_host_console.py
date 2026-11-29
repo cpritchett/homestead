@@ -149,6 +149,9 @@ def script(action):
     return "\n".join(lines)
 
 
+ACTION_WORDS = {"enable": "Installing the host console on {node}", "disable": "Removing the host console from {node}"}
+
+
 def _apply(node, uid, action):
     """Run one console action on one host and record what it is now. Called
     holding _lock, so one console action runs at a time."""
@@ -159,8 +162,12 @@ def _apply(node, uid, action):
         if not report:
             failed = next((s for s in out.splitlines() if s.startswith("HSCONSOLE-FAILED ")), "")
             said = "\n".join(s for s in out.splitlines() if s and not s.startswith("HSCONSOLE"))
-            raise ValueError((failed[len("HSCONSOLE-FAILED "):] + ": " if failed else "")
-                             + ((err or said)[-280:] or "the host gave no output"))
+            step = failed[len("HSCONSOLE-FAILED "):]
+            output = (err or said)[-280:]
+            doing = ACTION_WORDS.get(action, "Checking the host console on {node}").format(node=node)
+            import homestead_operations as OPS
+            raise OPS.HostOutput(f"{doing} failed" + (f" ({step})" if step else "")
+                                 + ("" if output else ". The host gave no output."), output)
         fields = dict(pair.split("=", 1) for pair in report.split()[1:])
         native, enabled = fields["native"] == "yes", fields["enabled"] == "yes"
         version = fields.get("version", "")
@@ -178,8 +185,9 @@ def _apply(node, uid, action):
                  "detail": detail}
     except Exception as error:
         state = _read()
+        # The host's record (Add-ons, admin) keeps what the host said.
         saved = dict(state.get(node) if (state.get(node) or {}).get("uid") == uid else {"uid": uid},
-                     failed_at=time.time(), detail=f"{action} failed: {str(error)[:300]}")
+                     failed_at=time.time(), detail=f"{action} failed: {getattr(error, 'whole', str(error))[:300]}")
         state[node] = saved
         SHARED.write_json(_path(), state, durable=True)
         raise
@@ -189,21 +197,44 @@ def _apply(node, uid, action):
     return saved
 
 
+def _busy():
+    """Whether another console action holds _lock now: the add-on's own pass,
+    or a job on another host. Asked on a lock of its own that never waits,
+    since _lock waits without a limit for a holder in this process."""
+    try:
+        with SHARED.SharedLock(_lock.name, directory=lambda: DATA_DIR, strict=True, timeout=0):
+            return False
+    except TimeoutError:
+        return True
+
+
 def status(item):
     ref = item["ref"]
     if ref.get("done"):
         return "succeeded", 100, ref["detail"]
     if ref["version"] != VERSION:
         return "failed", 0, "Homestead changed version while this console job was queued. Run it again from Add-ons."
+    if _busy():
+        # tick() can hold _lock for a couple of hosts' scripts: the job says so
+        # and asks again next round, rather than its step waiting minutes.
+        return "queued", 0, "Waiting for another host console action to finish."
     # Host-run uses one helper per node. Serialize console jobs across replicas.
+    # (Taken just after _busy() by someone else, this waits for them, as before.)
     with _lock:
         node = kget("/api/v1/nodes/" + urllib.parse.quote(ref["node"], safe=""))
         if node["metadata"].get("uid") != ref["uid"]:
             return "failed", 0, "The original host was replaced. Refresh Add-ons."
+        # Nothing else is saved until the script ends (up to minutes): say now
+        # what runs, so an earlier "Waiting for another…" is not left showing.
+        item.update(status="running", message={
+            "enable": f"Installing the host console on {ref['node']}.",
+            "disable": f"Removing the host console from {ref['node']}."}.get(
+                ref["action"], f"Checking the host console on {ref['node']}."))
+        ops.checkpoint(item)
         try:
             saved = _apply(ref["node"], ref["uid"], ref["action"])
         except Exception as error:
-            return "failed", 0, str(error)[:400]
+            return "failed", 0, error   # a host's output goes to the job's Log (homestead_operations._finish)
         ref.update(done=True, detail=saved["detail"])
         return "succeeded", 100, saved["detail"]
 
@@ -259,7 +290,7 @@ def tick(now=None):
                                             "disable": "host console removed"}.get(action, "host console checked")
                              + f" ({record['detail']})"))
             except Exception as error:
-                done.append((meta["name"], f"host console {action} failed, tried again in an hour: {str(error)[:200]}"))
+                done.append((meta["name"], f"host console {action} failed, tried again in an hour: {getattr(error, 'whole', str(error))[:200]}"))
             saved = _read()
             want = wanted(saved)
     return done

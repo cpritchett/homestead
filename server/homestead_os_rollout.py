@@ -38,6 +38,7 @@ import homestead_alerts as ALERTS
 import homestead_drain_blockers as DRAIN_BLOCKERS
 import homestead_history as HISTORY
 import homestead_lhcapacity as LHCAP
+import homestead_os_canary as CANARY
 import homestead_operations as OPS
 import homestead_routes as ROUTER
 import homestead_shared as SHARED
@@ -48,7 +49,7 @@ reboot = None           # (node, allow_data_risk) -> operation id; raises with t
 operation = None        # operation id -> the job-tray item, or None
 set_cordon = None       # (node, bool)
 power_job = None        # (node, since epoch) -> id of a power job for it not failed, or ""
-restart_check = None    # (node, allow_data_risk) -> (what the review would refuse with today or "", may it clear by itself)
+restart_check = None    # (node, allow_data_risk) -> (what the review would refuse with today or "", may it clear by itself, its reasons as parts)
 own_node = lambda: ""
 announce = lambda rollout: None   # rollout -> its job-tray entry
 DATA_DIR = "/data"
@@ -81,6 +82,11 @@ HOLD_NOTICE = 3 * 60
 WINDOW_RETRY = 5 * 60
 # A refused restart's note names what refused it, every drain blocker included.
 NOTE_LIMIT = 2000
+# A host whose install may still be running after its run ended (#1540) is looked at
+# this often while no run goes: one command on the host, as each look of a run is.
+INSTALL_LOOK = 60
+# A host that does not answer is looked at half as often after each failed look, down to this.
+INSTALL_LOOK_MAX = 15 * 60
 clock = time.monotonic
 _lock = SHARED.SharedLock("os-rollout")
 
@@ -89,6 +95,7 @@ def bind(_kget, _platform, _host_os, _reboot, _operation, _set_cordon, _own_node
          _power_job=None, _restart_check=None):
     global kget, platform, host_os, reboot, operation, set_cordon, own_node, DATA_DIR, announce, power_job, restart_check
     kget, platform, host_os, reboot, operation, set_cordon = _kget, _platform, _host_os, _reboot, _operation, _set_cordon
+    CANARY.kget = _kget
     own_node, DATA_DIR = _own_node, data_dir
     announce = _announce or (lambda rollout: None)
     power_job, restart_check = _power_job, _restart_check
@@ -213,9 +220,25 @@ def _in_rows(rows, name):
 
 
 def _busy_host(name):
-    """Why this host can't start: a job not ended that names it, of any kind, so
-    that a kind added later is refused rather than run into. "" when none. The
-    install would otherwise fail inside the run and wait out its error limit."""
+    """Why this host can't start: an install an earlier run left that may still be
+    running (#1540), or a job not ended that names it, of any kind, so that a kind
+    added later is refused rather than run into. "" when none. The install would
+    otherwise fail inside the run and wait out its error limit."""
+    row = (_load().get("installing") or {}).get(name)
+    if row is not None:
+        why = f"{name} may still be installing updates from an earlier OS update"
+        try:
+            nodes = _nodes()
+            ready = name in nodes and _ready(nodes[name])
+        except Exception:
+            ready = True    # unknown: the text the record gives
+        if not ready:
+            return f"{why}. Homestead checks again once {name} is Ready and no OS update runs. See {host_os.LOG} on {name}."
+        if row.get("unread"):
+            return (f"{why}, and Homestead cannot reach it to check. Make sure {name} answers. Homestead tries again "
+                    f"within {INSTALL_LOOK_MAX // 60} minutes while no OS update runs. See {host_os.LOG} on {name}.")
+        return (f"{why}. Homestead checks about once a minute while no OS update runs, and starts none there until "
+                f"that install has ended. See {host_os.LOG} on {name}.")
     for item in OPS.stored():
         ref = item.get("ref") or {}
         resource = item.get("resource") or {}
@@ -257,8 +280,15 @@ def start(reason="asked", now=None, only=None, restart=None):
         names.sort(key=lambda name: name == own)
         if not names:
             raise ValueError("no host is Ready")
+        # On more than one host the least loaded goes first, as the canary
+        # (homestead_os_canary): the others wait for a day of it passing.
+        canary = CANARY.pick(names, own)
+        if canary:
+            names.remove(canary)
+            names.insert(0, canary)
         now = now or time.time()
         rollout = {"id": f"os-{int(now)}", "reason": reason, "started": int(now), "nodes": names, "index": 0,
+                   "canary": canary or "",
                    "phase": "hold", "status": "running", "results": [], "message": "Holding automatic updates off",
                    "stop": False, "node": {},
                    # Not only the run's hosts: another host's own automatic update
@@ -299,9 +329,13 @@ def stop():
 
 
 def _holds(state, want_hold, names):
-    """Ubuntu's automatic updates held off (or let go) on each host that has them."""
+    """Ubuntu's automatic updates held off (or let go) on each host that has them.
+    A host whose install may still be running stays held (#1540)."""
     done = []
+    installing = state.get("installing") or {}
     for name in names:
+        if not want_hold and name in installing:
+            continue
         auto = (host_os.stored(name) or {}).get("auto") or {}
         if auto.get("tool") != "unattended-upgrades" or bool(auto.get("held")) == want_hold:
             continue
@@ -348,7 +382,7 @@ def _hold_round(now):
             held.append(name)
         except Exception as error:
             failure = (name, " ".join(str(error).split())[:200])
-            print(f"OS updates: {name}: could not hold unattended-upgrades: {failure[1]}", flush=True)
+            print(f"OS updates: {name}: could not hold unattended-upgrades: {getattr(error, 'whole', failure[1])}", flush=True)
             break
     spent = clock() - started
     with _lock:
@@ -376,6 +410,63 @@ def _hold_round(now):
         current["hold_failed"] = failed
         if json.dumps([current.get("held_hosts"), failed, current.get("error_last")], sort_keys=True) != before:
             _save(state)
+
+
+def _left_installing(state, name, now):
+    """name's install may go on after its run: held, and not started by a new run,
+    until _install_round sees it has ended (#1540)."""
+    state.setdefault("installing", {})[name] = {"since": int(now), "run": (state.get("rollout") or {}).get("id", "")}
+
+
+def _install_round(now):
+    """While no run goes, each host left installing is looked at again, at most
+    every INSTALL_LOOK: once its install unit is no longer active, the install has
+    ended, however it ended. A host that cannot be read stays, and waits twice as
+    long after each failed look, up to INSTALL_LOOK_MAX. A host not Ready, or gone,
+    stays too and is not looked at: each look is a helper pod that could wait a
+    minute for nothing. The looks are outside the lock, as _hold_round's tries are."""
+    now = now or time.time()
+    state = _load()
+    rows = state.get("installing") or {}
+    if not rows or (state.get("rollout") or {}).get("status") == "running":
+        return
+    try:
+        nodes = _nodes()
+    except Exception:
+        return    # the node list is read again next tick
+    seen, ended = {}, []
+    for name, row in sorted(rows.items()):
+        if now - row.get("looked", 0) < row.get("wait", INSTALL_LOOK):
+            continue
+        seen[name] = {"since": row.get("since"), "run": row.get("run"), "unread": "", "wait": INSTALL_LOOK}
+        if name not in nodes or not _ready(nodes[name]):
+            continue
+        try:
+            if not host_os.upgrade_state(name).get("active"):
+                ended.append(name)
+        except Exception as error:
+            seen[name]["unread"] = "unreachable"
+            seen[name]["wait"] = min(INSTALL_LOOK_MAX, 2 * row.get("wait", INSTALL_LOOK))
+            print(f"OS updates: {name}: whether its earlier install has ended could not be read: "
+                  f"{' '.join(str(error).split())[:120]}", flush=True)
+    if not seen:
+        return
+    with _lock:
+        state = _load()
+        rows = state.get("installing") or {}
+        for name, look in seen.items():
+            row = rows.get(name)
+            if row is None or (row.get("since"), row.get("run")) != (look["since"], look["run"]):
+                continue    # recorded again since this look began: the newer record stays
+            if name in ended:
+                rows.pop(name)
+            else:
+                row.update(looked=now, unread=look["unread"], wait=look["wait"])
+        if rows:
+            state["installing"] = rows
+        else:
+            state.pop("installing", None)
+        _save(state)
 
 
 def _alert(fact):
@@ -430,7 +521,7 @@ def _not_in_maintenance(name):
     waits it out for ERROR_LIMIT, then ends the rollout and lets go of the holds."""
     declared = _in_maintenance(name)
     if declared is None:
-        raise ValueError(f"{name}: whether it is in maintenance could not be read")
+        raise ValueError(f"Whether {name} is in maintenance could not be read")
     return not declared
 
 
@@ -447,7 +538,28 @@ def step(state, now=None):
     if phase == "hold":
         rollout["phase"], rollout["message"] = "next", "Starting with " + rollout["nodes"][0]
         return True
+    if phase == "canary":
+        if rollout.get("stop"):
+            rollout["phase"] = "next"
+            return True
+        verdict, words = CANARY.watch(rollout["soak"], now)
+        if verdict == "go":
+            rollout["canary_passed"], rollout["phase"] = True, "next"
+        elif verdict == "stop":
+            # A hold, not a host that broke: the run ends "stopped", the other hosts left as they are (#1527).
+            rollout["stop"], rollout["phase"] = True, "next"
+            rollout["canary_failed"] = words
+        changed = rollout.get("message") != words
+        rollout["message"] = words[:300]
+        return verdict != "wait" or changed
     if phase == "next":
+        # The canary updated and restarted: the other hosts wait for its soak.
+        first = (rollout.get("results") or [{}])[0]
+        if (rollout.get("canary") and rollout["index"] == 1 and len(rollout["nodes"]) > 1 and not rollout.get("stop")
+                and not rollout.get("canary_passed") and first.get("node") == rollout["canary"] and first.get("ok")):
+            rollout["phase"], rollout["soak"] = "canary", {"name": rollout["canary"], "since": now}
+            rollout["message"] = f"{rollout['canary']} is the canary: the other hosts follow after a day of it passing"
+            return True
         if rollout.get("stop") or rollout["index"] >= len(rollout["nodes"]):
             return _finish(state, rollout, now)
         name = rollout["nodes"][rollout["index"]]
@@ -460,18 +572,23 @@ def step(state, now=None):
             _result(rollout, False, "in maintenance, so left alone")
             return True
         rollout["node"]["cordoned_before"] = bool((item.get("spec") or {}).get("unschedulable"))
-        rollout["phase"], rollout["message"] = "check", f"{name}: refreshing its package lists"
+        rollout["phase"], rollout["message"] = "check", f"Refreshing the package lists on {name}"
         return True
     name = node["name"]
     if phase == "check":
         facts = host_os.read(name, refresh=True)
+        if facts.get("upgrading"):
+            # An install Homestead is not following: upgrade_begin would refuse it (#1540).
+            _left_installing(state, name, now)
+            _result(rollout, False, f"an earlier install is still running, so left alone. See {host_os.LOG} there")
+            return True
         node.update(updates=len(facts.get("updates") or []), security=facts.get("security", 0))
         if node["updates"]:
             host_os.upgrade_begin(name, facts, node)
             rollout["phase"], node["since"] = "installing", now
-            rollout["message"] = f"{name}: installing {node['updates']} update{'s' if node['updates'] != 1 else ''}"
+            rollout["message"] = f"Installing {node['updates']} update{'s' if node['updates'] != 1 else ''} on {name}"
         elif facts.get("reboot") and config["reboot"] == "when-needed":
-            rollout["phase"], rollout["message"] = "restart", f"{name}: up to date, and needs a restart"
+            rollout["phase"], rollout["message"] = "restart", f"{name} is up to date, and needs a restart"
         elif facts.get("reboot"):
             _result(rollout, True, "Up to date. " + NEEDS_RESTART, restart_needed=True)
         else:
@@ -485,16 +602,22 @@ def step(state, now=None):
             host_os.upgrade_done(name, node)
         if state_now["running"]:
             if now - node.get("since", now) > INSTALL_LIMIT:
+                # Its install is in a state no one knows: failed, as an install that stopped with an error is (#1530).
+                _left_installing(state, name, now)
                 _result(rollout, False, f"updates did not finish within two hours. See {host_os.LOG} there")
-                rollout["stop"] = True
+                rollout["stop"], rollout["failed"] = True, True
             elif node.get("unconfirmed") and not state_now.get("active"):
                 # The log's last line may be an earlier install's.
                 rollout["message"] = (f"{name} needs attention: the update launch did not finish within "
                                       f"{node['unconfirmed']:g} seconds, so Homestead cannot tell whether it started. "
                                       f"{name} stays held while Homestead looks for its result. If there is none within two "
                                       f"hours, the rollout stops. Check {host_os.LOG} on {name}.")
+            elif state_now.get("last"):
+                # The host's line goes to the job's Log (status), not to the job list.
+                rollout["output"] = [OPS.plain_message(f"{name} said {state_now['last']}")[:240]]
+                rollout["message"] = f"Installing updates on {name}. Its latest output is in the job's Log, under Jobs."
             else:
-                rollout["message"] = f"{name}: {state_now.get('last') or 'installing updates'}"[:200]
+                rollout["message"] = f"Installing updates on {name}"
             return True
         if state_now.get("code") not in ("0", 0):
             _result(rollout, False, f"the package manager stopped with code {state_now.get('code')}. "
@@ -503,7 +626,7 @@ def step(state, now=None):
             return True
         facts = host_os.read(name)
         if facts.get("reboot") and config["reboot"] == "when-needed":
-            rollout["phase"], rollout["message"] = "restart", f"{name}: updates installed. Restarting it."
+            rollout["phase"], rollout["message"] = "restart", f"Updates are installed on {name}. Restarting it."
         elif facts.get("reboot"):
             _result(rollout, True, "Updates installed. " + NEEDS_RESTART, restart_needed=True)
         else:
@@ -520,7 +643,7 @@ def step(state, now=None):
             node.pop("waiting", None)
             node.pop("wait_why", None)
             rollout["phase"], node["since"] = "restarting", now
-            rollout["message"] = f"{name}: draining and restarting"
+            rollout["message"] = f"Draining and restarting {name}"
             return True
         if rollout.get("stop") and node.get("waiting"):
             # Stop during a wait ends the run at once (Andreas, 5 Nov): nobody asked
@@ -540,7 +663,7 @@ def step(state, now=None):
                     return _stopped_waiting(rollout, wait_why)
                 node["attempts"] -= 1
                 node["waiting"], node["wait_why"] = True, wait_why
-                rollout["message"] = f"{name}: the Kubernetes API is busy ({str(error)[:60]}). Trying again."
+                rollout["message"] = f"The Kubernetes API is busy ({str(error)[:60]}), so restarting {name} is tried again."
                 return True
             copies = "only healthy copy" in str(error)
             if isinstance(error, DRAIN_BLOCKERS.MayClear) and now - node.setdefault("copies_since", now) < COPIES_WAIT:
@@ -551,8 +674,8 @@ def step(state, now=None):
                 # read or Longhorn may answer soon: wait rather than leave this
                 # host for a person. Once a tick: the review is many reads.
                 node["attempts"] -= 1
-                rollout["message"] = (f"{name}: waiting for volume copies to finish rebuilding before restarting it" if copies
-                                      else f"{name}: waiting up to 15 minutes before restarting it: {str(error)[:160]}")
+                rollout["message"] = (f"Restarting {name} is waiting for volume copies to finish rebuilding" if copies
+                                      else f"Restarting {name} is waiting up to 15 minutes ({str(error)[:160]})")
                 return False
             # Refused by the review, or stopped before power was sent: the
             # host keeps its updates and waits for someone.
@@ -562,7 +685,7 @@ def step(state, now=None):
         node.pop("waiting", None)
         node.pop("wait_why", None)
         rollout["phase"], node["since"] = "restarting", now
-        rollout["message"] = f"{name}: draining and restarting"
+        rollout["message"] = f"Draining and restarting {name}"
         return True
     if phase == "restarting":
         item = operation(node.get("op")) or {}
@@ -579,7 +702,7 @@ def step(state, now=None):
                                                           "power was not sent", "stopped before power was sent")):
                 if node.get("attempts", 0) < 2:
                     # Homestead itself was likely drained off it mid-way.
-                    rollout["phase"], rollout["message"] = "restart", f"{name}: restarting again ({message[:80]})"
+                    rollout["phase"], rollout["message"] = "restart", f"Restarting {name} again ({message[:80]})"
                     return True
             _result(rollout, False, f"restart did not complete: {message[:220]}")
             rollout["stop"], rollout["failed"] = True, True
@@ -588,7 +711,7 @@ def step(state, now=None):
             _result(rollout, False, "the restart was not confirmed within 45 minutes. It is left cordoned")
             rollout["stop"], rollout["failed"] = True, True
             return True
-        rollout["message"] = f"{name}: {item.get('message') or 'restarting'}"[:200]
+        rollout["message"] = (f"Restarting {name}. {item['message']}" if item.get("message") else f"Restarting {name}")[:200]
         return False
     return False
 
@@ -616,7 +739,15 @@ def _finish(state, rollout, now):
     rollout["status"] = "failed" if rollout.get("failed") else "stopped" if rollout.get("stop") and \
         (rollout["index"] < len(rollout["nodes"]) or rollout.get("stopped_waiting")) else "succeeded"
     rollout["finished"] = int(now)
-    words = [f"{len(results)} host{'s' if len(results) != 1 else ''} done", f"{restarted} restarted"]
+    # A host left alone or that failed is not done (#1530); the last that failed is named below.
+    done = sum(1 for r in results if r["ok"])
+    words = [f"{done} host{'s' if done != 1 else ''} done", f"{restarted} restarted"]
+    if rollout.get("canary_failed"):
+        # What happened to which host, first (#1527): the canary is the one host done.
+        first = results[0] if results else {}
+        why = rollout["canary_failed"]
+        words = [f"{rollout['canary']} was updated first{', and restarted' if first.get('restarted') else ''}, "
+                 f"then its check stopped the update. {why[:1].upper()}{why[1:]}"]
     if waiting:
         # Why the first was not restarted - the review's reason - so the job
         # says what to fix, not only who waits.
@@ -633,7 +764,7 @@ def _finish(state, rollout, now):
         words.append(f"automatic updates could not be held on {name} ({row.get('error')})")
     rollout["message"] = "; ".join(words)
     rollout["phase"] = "done"
-    state["last_rollout"] = {k: rollout.get(k) for k in ("id", "status", "finished", "message", "reason", "nodes")}
+    state["last_rollout"] = {k: rollout.get(k) for k in ("id", "status", "finished", "message", "reason", "nodes", "index")}
     return True
 
 
@@ -647,6 +778,11 @@ def _failing(state, error, now=None):
     now = now or time.time()
     rollout = state.get("rollout") or {}
     text = " ".join(str(error).split())[:200]
+    if getattr(error, "output", None):
+        # What the host printed goes to the job's Log (job_status), not to the job list.
+        name = (rollout.get("node") or {}).get("name") or "the host"
+        rollout["output"] = [OPS.plain_message(f"{name} said {line}")[:240] for line in error.output]
+        text += ". The host's output is in the job's Log"
     since, last = rollout.get("error_since"), rollout.get("error_last", rollout.get("error_since"))
     if (not isinstance(since, (int, float)) or not isinstance(last, (int, float))
             or since > now or last > now or now - last > ERROR_GAP):
@@ -656,8 +792,11 @@ def _failing(state, error, now=None):
     # A host installing gets its install time, as a lone host-os job does.
     limit = INSTALL_LIMIT if phase == "installing" else ERROR_LIMIT
     if now - since <= limit or rollout.get("status") != "running":
-        rollout["message"] = f"waiting: {text}"
+        rollout["message"] = f"The rollout is waiting and tries again. {text[:1].upper()}{text[1:]}."
         return False
+    if phase == "installing" and (rollout.get("node") or {}).get("name"):
+        # Its install was started, so it may still be running (#1540).
+        _left_installing(state, (rollout.get("node") or {}).get("name"), now)
     left = (". Its updates may still be installing" if phase == "installing" else
             ". It is left cordoned" if phase in ("restart", "restarting") else "")
     _result(rollout, False, f"no answer for {limit // 60} min: {text}{left}")
@@ -747,6 +886,7 @@ def tick(now=None):
     p = platform() or {}
     if p.get("harvester") or p.get("distribution") not in ("k3s", "rke2"):
         return None
+    _install_round(now)
     with _lock:
         state = _load()
         running = (state.get("rollout") or {}).get("status") == "running"
@@ -789,11 +929,48 @@ def status(item):
     if rollout.get("id") != (item.get("ref") or {}).get("rollout"):
         last = _load().get("last_rollout") or {}
         if last.get("id") == (item.get("ref") or {}).get("rollout"):
-            return JOB_STATUS.get(last.get("status"), last.get("status") or "succeeded"), 100, last.get("message") or ""
+            return JOB_STATUS.get(last.get("status"), last.get("status") or "succeeded"), _progress(last), last.get("message") or ""
         return "failed", item.get("progress", 0), "this rollout's record is gone"
+    return JOB_STATUS.get(rollout.get("status"), rollout.get("status", "running")), _progress(rollout), rollout.get("message", "")
+
+
+def _progress(rollout):
+    """The share of the run's hosts reached: under 100 while it runs; for a stopped
+    run, not a full bar for hosts it left alone (#1527); 100 for any other end."""
     total = max(1, len(rollout.get("nodes") or []))
-    progress = min(99, int(rollout.get("index", 0) * 100 / total)) if rollout.get("status") == "running" else 100
-    return JOB_STATUS.get(rollout.get("status"), rollout.get("status", "running")), progress, rollout.get("message", "")
+    share = int((rollout.get("index") or 0) * 100 / total)
+    status = rollout.get("status", "running")
+    return min(99, share) if status == "running" else share if status == "stopped" and "index" in rollout else 100
+
+
+def alert_facts():
+    """A run its first host's check stopped, as an alert (#1527) until a new run
+    starts or its job is dismissed. Raised after the stop and gone once a new run
+    begins, so it is never new during that run's check (homestead_os_canary)."""
+    rollout = _load().get("rollout") or {}
+    if rollout.get("status") != "stopped" or not rollout.get("canary_failed"):
+        return []
+    # Its job, found by its ref: start() saves the run before the job is made.
+    job = next((item.get("id") for item in OPS.stored() if item.get("kind") == "os-rollout"
+                and (item.get("ref") or {}).get("rollout") == rollout.get("id")), "")
+    if not job:
+        return []    # its job was dismissed
+    return [{"key": f"os-update-stopped:{rollout.get('id')}", "category": "degraded", "severity": "degraded",
+             "title": "An OS update stopped after its first host",
+             "resolved": "The stopped OS update no longer needs attention",
+             "body": f"{rollout.get('message') or rollout['canary_failed']}. Starting the update again checks the first host "
+                     "for another day before the other hosts. Dismissing its job clears this alert.",
+             "href": f"/?job={job}"}]
+
+
+def job_status(item):
+    """status(item), with what the host being updated printed (output) noted in
+    the job's Log: the job list says only the rollout's own sentence."""
+    found = status(item)
+    rollout = _load().get("rollout") or {}
+    if rollout.get("id") == (item.get("ref") or {}).get("rollout") and rollout.get("output"):
+        OPS.note_output(item, rollout["output"])
+    return found
 
 
 def report():
@@ -833,8 +1010,10 @@ def preview(names):
     """What an update of these hosts would do, for its review, and what the
     restart checks would say today. Read only. Hosts in the order they would
     run. blocked says why it can't start now; restart_refusal only means that
-    host would install and then wait for a person. The token follows what the
-    person would be agreeing to, not the time anything was read."""
+    host would install and then wait for a person, and restart_reasons says the
+    same one reason at a time. The token follows what the person would be
+    agreeing to, not the time anything was read; the reasons are not in it, as
+    the words already are."""
     names = _chosen(names)
     p = platform(30) or {}
     if p.get("harvester") or p.get("distribution") not in ("k3s", "rke2"):
@@ -850,17 +1029,19 @@ def preview(names):
     for name in sorted(names, key=lambda name: (name == own, name)):
         facts = host_os.stored(name) or {}
         ready = name in nodes and _ready(nodes[name])
-        refusal, may_clear, unread = "", False, ""
+        refusal, may_clear, reasons, unread = "", False, [], ""
         if ready:
             try:
                 if restart_check is None:
                     raise ValueError("the restart checks are not available")
-                refusal, may_clear = restart_check(name, config["single_copy"])
+                refusal, may_clear, reasons = restart_check(name, config["single_copy"])
+                reasons = list(reasons)
             except Exception as error:
                 unread = str(error)[:200]
         hosts.append({"node": name, "ready": ready, "updates": facts.get("updates") or [], "security": facts.get("security", 0),
                       "reboot": bool(facts.get("reboot")), "reboot_for": facts.get("reboot_for") or "", "at": facts.get("at"),
                       "homestead_here": name == own, "restart_refusal": refusal, "restart_may_clear": may_clear, "restart_unread": unread,
+                      "restart_reasons": reasons,
                       "busy": _busy_host(name), "unclean_restart": LHCAP.unclean_restart_warning(lone, name)})
     missing = [h["node"] for h in hosts if not h["ready"]]
     blocked = (RUNNING if (state.get("rollout") or {}).get("status") == "running" else "") or _busy_cluster() \
@@ -906,4 +1087,4 @@ ROUTES = {
 
 def register(ops):
     """The job store's entry for an OS update rolled across the hosts (#622)."""
-    ops.RESOLVERS["os-rollout"] = status
+    ops.RESOLVERS["os-rollout"] = job_status

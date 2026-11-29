@@ -53,9 +53,11 @@ case "${1:-}" in
     UI_TABLE_SCREENSHOTS=release-assets/pages/ui-table node tests/integration/ui-table-phone.mjs
     IPAM_FIGURES_SCREENSHOTS=release-assets/pages/ipam-figures node tests/integration/ipam-figures.mjs
     node tests/integration/unread-is-not-empty.mjs
+    node tests/integration/hardware-browse-host-read.mjs
     UPTIME_STRIP_SCREENSHOTS=release-assets/pages/uptime-strip node tests/integration/host-uptime-strip.mjs
     HOST_MAINTENANCE_SCREENSHOTS=release-assets/pages/host-maintenance node tests/integration/host-maintenance.mjs
     node tests/integration/settings-reads.mjs
+    node tests/integration/volumes-page-reads.mjs
     ;;
   pages-dashboard)
     INSIGHTS_OUTPUT=release-assets/pages/insights node tests/integration/health-insights.mjs
@@ -84,6 +86,7 @@ case "${1:-}" in
   pages-live)
     node scripts/check_dashboard_stream.mjs
     node scripts/check_icon_retries.mjs
+    node scripts/check_logos_everywhere.mjs
     node scripts/check_lh_v2_back.mjs
     node scripts/check_move_send.mjs
     VOLUME_SCREENSHOTS=release-assets/pages/planned-volumes node tests/integration/planned-container-volumes.mjs

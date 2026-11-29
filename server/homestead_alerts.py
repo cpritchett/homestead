@@ -4,6 +4,7 @@ Acknowledgement suppresses the observed baseline, never the underlying health
 finding. New signals, higher severity or worse measurements re-arm an incident.
 Source failures retain prior observations; only confirmed absence resolves it.
 """
+import bisect
 import hashlib
 import http.client
 import json
@@ -12,7 +13,9 @@ import re
 import time
 import urllib.error
 import homestead_history as HISTORY
+import homestead_read_deadline as DEADLINE
 import homestead_shared as SHARED
+import homestead_value_masks as MASKS
 
 DATA_DIR = "/data"
 HOLD = 60
@@ -370,7 +373,7 @@ def health_facts(overview):
         kind, name, issues = row["kind"], row["name"], row["issues"]
         critical = any(i.get("severity") == "critical" for i in issues)
         href = {"Node": "/nodes", "Disk": "/nodes", "Volume": "/volumes", "Backup": "/data-protection",
-                "Trim": "/data-protection#housekeeping"}.get(kind, "/containers")
+                "Trim": "/data-protection/settings#housekeeping"}.get(kind, "/containers")
         if all(i.get("one_host") for i in issues):
             # Short of hosts, not broken (#841): the offer is in Cluster Health.
             href = "/system/cluster?section=health"
@@ -453,13 +456,262 @@ _PLAIN = [
 ]
 
 
+# What _hidden_more looks for in _PLAIN's output. Each pattern is tried in
+# bounded time: no nested quantifier, and a run is only entered at its start.
+_FIELD = re.compile(r"(?<![A-Za-z0-9_.-])(\\?['\"]?)([A-Za-z0-9_.-]+)\1 ?[:=] ?")  # password=, "token": , X-Api-Key:
+_QUOTED = {q: re.compile(q + r"(?:[^" + q + r"\\]|\\.)*" + q + "?") for q in "'\""}
+_SCHEME = re.compile(r"(?i:basic|bearer|digest|negotiate|ntlm|token|apikey|hoba|mutual|oauth|dpop|kerberos"
+                     r"|aws4-hmac-sha256) (?=\S)")
+# Kubernetes' field error types: the type stays shown, a value it repeats is hidden.
+_FIELD_ERROR = re.compile(r"(?:(?:Invalid|Unsupported|Duplicate) value|Not found)(: )"
+                          r"|(?:Required value|Forbidden:|Too long:|Too many:|Internal error:)(?= |$)")
+_BLOCK = re.compile(r"[|>][-+]?(?= |$)")
+_SIGNED = re.compile(r"eyJ[A-Za-z0-9_-]*(\.)?"
+                     r"|<hidden>\.((?:<hidden>|[A-Za-z0-9_-])+\.(?:<hidden>|[A-Za-z0-9_-])+)(?![A-Za-z0-9_.-])")
+_JOIN = re.compile(r"(?<![A-Za-z0-9])[a-z0-9]{6}\.[a-z0-9]{16}(?![A-Za-z0-9])")
+_LETTERS = re.compile(r"(?<![A-Za-z])[A-Za-z]{24,}")
+_SLASHED = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]*[/+][A-Za-z0-9+/=_-]*")
+_WORD = re.compile(r"\S+")
+_DIGEST = re.compile(r"sha\d{1,4}:")
+_UPPER, _DIGIT = re.compile("[A-Z]"), re.compile("[0-9]")
+_RUN = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_.-<>")
+
+
+def _upper_share(run):
+    letters = sum(c.isalpha() for c in run)
+    return letters, sum("A" <= c <= "Z" for c in run) / (letters or 1)
+
+
+def _key_like(m):
+    """A run of letters, or of pieces joined by / or +, that reads as a key
+    rather than a word, a CamelCase name or a path."""
+    run = m.group(0)
+    if run.isalpha():
+        return len(run) >= 48 or 0.25 <= _upper_share(run)[1] <= 0.75
+    if sum(1 for piece in run.split("/") if _UPPER.search(piece) and _DIGIT.search(piece)) >= 2:
+        return True
+    letters, upper = _upper_share(run)
+    return len(run) >= 30 and upper >= 0.25 and (1 - upper) * letters >= letters / 10
+
+
+def _signed(m):
+    """A token's head and a dot, or a hidden head and two parts that are
+    not a lowercase name (a hidden name's domain stays shown)."""
+    if m.group(0).startswith("eyJ"):
+        return m.group(1) is not None
+    return "<hidden>" in m.group(2) or bool(_UPPER.search(m.group(2)))
+
+
+def _space(text, at):
+    """Where the next space from at is, or the end of text."""
+    found = text.find(" ", at)
+    return len(text) if found < 0 else found
+
+
+def _find(text, what, at, seen):
+    """text.find(what, at), remembering the last answer in seen: the
+    fields are read left to right, so each part of text is searched once."""
+    start, found = seen.get(what, (len(text) + 1, -1))
+    if not start <= at <= (len(text) if found < 0 else found):
+        found = text.find(what, at)
+        seen[what] = (at, found)
+    return found
+
+
+def _value_end(text, at, name, seen, typed=True):
+    """Where the value of the field named name, starting at at, ends: the
+    next space, and not before its closing quote, bracket or escaped quote.
+    A block value and a header's value (Authorization, Cookie) run to the
+    end, with a known scheme word and a field error's type left shown."""
+    if name.lower().endswith(("authorization", "cookie")):    # a header's value runs to the end of its line
+        scheme = _SCHEME.match(text, at) if name.lower().endswith("authorization") else None
+        return (scheme.end() if scheme else at), len(text)
+    if text.startswith(("\\\"", "\\'"), at):
+        close = text.find(text[at:at + 2], at + 2)
+        return at, _space(text, len(text) if close < 0 else close + 2)
+    quoted = _QUOTED.get(text[at + 1:at + 2]) if text[at:at + 1] in tuple("bBuUrRfF") else None
+    if quoted:
+        return at, _space(text, quoted.match(text, at + 1).end())
+    quoted = _QUOTED.get(text[at:at + 1])
+    if quoted:
+        return at, _space(text, quoted.match(text, at).end())
+    if text.startswith("[", at):
+        close, inner = _find(text, "]", at, seen), _find(text, "[", at + 1, seen)
+        if close < 0 or -1 < inner < close:             # not closed, or a list in a list: to the end
+            return at, len(text)
+        return at, _space(text, close + 1)
+    if _BLOCK.match(text, at):
+        return at, len(text)
+    error = _FIELD_ERROR.match(text, at) if typed else None
+    if error:
+        return _value_end(text, error.end(), "", seen, False) if error.group(1) else (at, at)
+    end = _space(text, at)
+    if text.count('"', at, end) % 2:                    # a quoted part with a space in it
+        close = text.find('"', end)
+        end = len(text) if close < 0 else _space(text, close + 1)
+    while text[end - 1:end] in (";", ",") and end < len(text):
+        after = _space(text, end + 1)
+        if "=" not in text[end + 1:after]:
+            break
+        end = after
+    return at, end
+
+
+def _hidden_more(text):
+    """text, already through _PLAIN, with more of it hidden: the value of a
+    field named like a password, key or token, a login before an @, a signed
+    token, a join token and a long key. It only turns parts of text into the
+    marker, so nothing _PLAIN hid can show again."""
+    seen = {}
+    spans = [_value_end(text, m.end(), m.group(2), seen) for m in _FIELD.finditer(text)
+             if MASKS.SECRET_WORD.search(m.group(2))]
+    for word in _WORD.finditer(text):
+        colon, at = word.group(0).find(":"), len(word.group(0))
+        while colon >= 0 and (at := word.group(0).rfind("@", colon, at)) > colon:
+            if not _DIGEST.match(word.group(0), at + 1):
+                spans.append((word.start(), word.start() + at + 1))
+                break
+    for pattern, keep in ((_SIGNED, _signed), (_JOIN, None), (_LETTERS, _key_like), (_SLASHED, _key_like)):
+        floor, at = 0, 0
+        while m := pattern.search(text, at):
+            at = max(m.end(), m.start() + 1)
+            if keep and not keep(m):
+                continue
+            start, end = m.start(), m.end()             # the whole run it sits in
+            while start > floor and text[start - 1] in _RUN:
+                start -= 1
+            while end < len(text) and text[end] in _RUN:
+                end += 1
+            spans.append((start, end))
+            floor = at = end
+    out, shown = [], 0
+    for start, end in sorted(s for s in spans if s[1] > s[0]):
+        if start > shown or not out:
+            out += [text[shown:start], "<hidden>"]
+        shown = max(shown, end)
+    return "".join(out) + text[shown:]
+
+
+# Two kinds of name are kept although _PLAIN hides them, as they are what a
+# person needs to find the problem. _PLAIN's rules, their order and what each
+# matches are untouched: where the rule that hides a kept name matches it, the
+# name is set aside instead of replaced, and put back once every rule has run.
+# _hidden_more then runs on that text as it does on _PLAIN's (a name set aside
+# is one character to it, so a name inside a value it hides goes with the
+# value). The text is then what _PLAIN and _hidden_more make of it, except that
+# a kept name stands where _PLAIN would have put its marker. plain_error checks
+# this on every call: with each slot given back its marker, the text must equal
+# their own output, or their own output is what it returns. Kept:
+# - a run the last rule hides (20 or more of letters, digits and +_=-) that is
+#   wholly a Longhorn volume's name, its replica's or its engine's;
+# - a quoted dotted name the address rule hides that is exactly one of the API
+#   groups in Homestead's API paths or a Longhorn object it reads (a closed
+#   list; any other may be a host).
+_API_GROUPS = {
+    "longhorn.io", "kubevirt.io", "cdi.kubevirt.io", "subresources.kubevirt.io", "upload.cdi.kubevirt.io",
+    "storage.k8s.io", "snapshot.storage.k8s.io", "coordination.k8s.io", "networking.k8s.io", "scheduling.k8s.io",
+    "metrics.k8s.io", "discovery.k8s.io", "rbac.authorization.k8s.io", "apiextensions.k8s.io",
+    "admissionregistration.k8s.io", "certificates.k8s.io", "cluster.x-k8s.io", "helm.cattle.io", "upgrade.cattle.io",
+    "k8s.cni.cncf.io", "harvesterhci.io", "network.harvesterhci.io", "loadbalancer.harvesterhci.io",
+    "devices.harvesterhci.io", "metallb.io", "cert-manager.io",
+    "volumes.longhorn.io", "engines.longhorn.io", "replicas.longhorn.io", "nodes.longhorn.io",
+    "settings.longhorn.io", "volumeattachments.longhorn.io",
+}
+_VOLUME = re.compile(r"pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-r-[0-9a-f]{8}|-e-\d{1,3})?")
+# By the rule's place in _PLAIN (a test pins the rules and their order).
+_KEPT = {2: lambda found: found[1:-1] in _API_GROUPS,
+         len(_PLAIN) - 1: _VOLUME.fullmatch}
+# A name set aside waits as one private-use character, its index into the
+# list of names. The input's own private-use characters are replaced first,
+# so a text cannot forge one, and only those indexes are put back. A rule
+# or _hidden_more may take a slot into what it hides; the name then goes with
+# it, and only slots still in the text are put back.
+_SLOTS = re.compile("[\ue000-\uf8ff]")
+_SLOT_COUNT = 0xf8ff - 0xe000 + 1
+
+
+def _apply(index, text, kept):
+    """The rule at index, as pattern.sub(word, text) applies it, but a match
+    that is a kept name goes into kept and leaves its slot."""
+    pattern, word = _PLAIN[index]
+    keep = _KEPT.get(index)
+    if keep is None:
+        return pattern.sub(word, text)
+
+    def replace(match):
+        if keep(match.group(0)) and len(kept) < _SLOT_COUNT:
+            kept.append((match.group(0), match.expand(word)))
+            return chr(0xe000 + len(kept) - 1)
+        return match.expand(word)
+    return pattern.sub(replace, text)
+
+
+# The rules read at most this many characters of an error, once it is one
+# line: the first rule's time grows with the square of a run of joined words
+# (measured: about 20 seconds at 100,000 characters), and at this length
+# the slowest text found takes under 10 ms a pass. A real error from the API server
+# or Longhorn is a few hundred characters, and at most 240 are shown.
+_HEAD = 2000
+_OPENER = re.compile(r"\b(?:host|server|address)=['\"]", re.I)    # where the second rule starts a match
+_BEARER = re.compile(r"bearer$", re.I)                            # a word the sixth rule may join to the next
+
+
+def _head(text):
+    """text (one line, one space between words) and whether it was cut: when
+    longer than _HEAD, its longest start of at most _HEAD characters that
+    ends before a space, so every rule sees whole words, shortened while its
+    last word ends in "bearer" (_PLAIN's sixth rule reads the word after it)
+    or a quote the second rule may open (host=") is not followed by a quote
+    that stays for it to close on (one in a word without "://", which the
+    first rule may take). What _hidden_more reads past a space (a quoted or
+    bracketed value, a header's or block's value) runs to the end of the
+    head. So every character the head's text shows, the whole text's shows
+    at the same place (tests: LongTextTests)."""
+    if len(text) <= _HEAD:
+        return text, False
+    end = max(text.rfind(" ", 0, _HEAD + 1), 0)
+    closers = [word.start() + at for word in _WORD.finditer(text, 0, end) if "://" not in word.group(0)
+               for at, char in enumerate(word.group(0)) if char in "'\""]
+    openers = [(m.start(), m.end() - 1) for m in _OPENER.finditer(text, 0, end)]
+    quotes = [quote for _, quote in openers]
+    while end:
+        word = text.rfind(" ", 0, end) + 1
+        if _BEARER.search(text, word, end):
+            end = max(word - 1, 0)
+            continue
+        before = bisect.bisect_left(closers, end)
+        last = closers[before - 1] if before else -1
+        first = bisect.bisect_left(quotes, last)         # the first opener with no closer after its quote
+        if first < len(openers) and openers[first][0] < end:
+            end = max(text.rfind(" ", 0, openers[first][0]), 0)
+            continue
+        break
+    return text[:end], True
+
+
 def plain_error(text, limit=160):
     """An error as it may go to a notification channel: one short line,
-    addresses, URLs and token-shaped strings replaced, cut at limit."""
-    text = " ".join(str(text or "").split())
-    for pattern, word in _PLAIN:
-        text = pattern.sub(word, text)
-    return text if len(text) <= limit else text[:limit - 1] + "…"
+    addresses, URLs and token-shaped strings replaced, cut at limit; a
+    Longhorn volume's name and Homestead's API groups kept (above). Of a
+    text longer than _HEAD characters only its head is read (_head), and
+    " …" says so."""
+    text, cut = _head(" ".join(str(text or "").split()))
+    slotted, kept = _SLOTS.sub("\ufffd", text), []
+    for index in range(len(_PLAIN)):
+        slotted = _apply(index, slotted, kept)
+    slotted = _hidden_more(slotted)
+    if not kept and not _SLOTS.search(text):
+        plain = slotted                    # nothing set aside or cleared: the rules' own output
+    else:
+        plain = text
+        for pattern, word in _PLAIN:
+            plain = pattern.sub(word, plain)
+        plain = _hidden_more(plain)
+        if kept and _SLOTS.sub(lambda m: kept[ord(m.group(0)) - 0xe000][1], slotted) == plain:
+            plain = _SLOTS.sub(lambda m: kept[ord(m.group(0)) - 0xe000][0], slotted)
+    if cut:
+        plain = f"{plain} …".lstrip()
+    return plain if len(plain) <= limit else plain[:limit - 1] + "…"
 
 
 # Failures that mean the API server did not answer: on this path every
@@ -482,6 +734,8 @@ def read_failure(error):
     text = str(cause)
     if not text or isinstance(cause, KeyError):
         text = f"{type(cause).__name__} {text}".strip()
+    if isinstance(cause, DEADLINE.Spent):               # its message is the page's ("Try again"), not an alert's
+        return "the cluster's API did not answer in time"
     if isinstance(cause, _NO_ANSWER):                   # URLError is an OSError too
         return f"the cluster's API did not answer ({plain_error(text)})"
     return f"the read failed ({plain_error(text)})"

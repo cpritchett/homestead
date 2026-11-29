@@ -141,7 +141,7 @@ Tools come in three classes:
 | `preview_compose` | What a Docker Compose file would deploy, and its review, without deploying it | `containers:manage` | change |
 | `apply_compose` | Deploys a Compose file as preview_compose reviewed it | `containers:manage` | change |
 | `preview_edit_container` | What saving these settings (from get_container_settings, changed) would do: what restarts, and the capacity review | `containers:manage` | change |
-| `edit_container` | Saves a container's settings as preview_edit_container reviewed them: the same settings plus, inside settings, its capacity_token and confirm_capacity: true | `containers:manage` | change |
+| `edit_container` | Saves a container's settings as preview_edit_container reviewed them: the same settings plus, inside settings, its capacity_token and confirm_capacity: true. A save that deletes values stored in the app's Secret (the preview's secret_removed, except a renamed variable's old key) cannot be undone, so it never runs on the agent's call: it becomes a request a person approves in Homestead, which lists those values; confirm_secret_removed is ignored here. Such an edit that also needs an administrator is refused: it is made on the Edit page | `containers:manage` | change |
 | `scale_container` | Sets how many copies of a container run | `containers:manage` | change |
 | `preview_move_container` | Whether a container fits on another host, and its capacity_token for move_container | `containers:manage` | change |
 | `move_container` | Moves a container to another host as preview_move_container reviewed it | `containers:manage` | change |
@@ -227,6 +227,7 @@ Tools come in three classes:
 | `revert_to_snapshot` | Asks to roll a volume back to a snapshot: what was written since is lost, and what uses it stops meanwhile | `storage:manage` | destructive |
 | `restore_backup` | Asks to restore a backup as a new volume | `storage:manage` | destructive |
 | `delete_backup` | Asks to delete a backup from the backup target | `storage:manage` | destructive |
+| `run_restore_test` | Asks to check that an app's backups restore, as Test now on Data protection does; no app's data and no backup changes | `storage:manage` | destructive |
 | `change_storage_class` | Asks to move a volume's data to another storage class; what uses it stops while it copies | `storage:manage` | destructive |
 | `get_backup_overview` | Backup and snapshot jobs, the groups that hold volumes to them, and the backup target | `read` | read |
 | `save_backup_group` | Creates or changes a group of volumes and the jobs that apply to it: settings {name, jobs, volumes, original} | `storage:manage` | change |
@@ -238,7 +239,7 @@ Tools come in three classes:
 | `trim_volume` | Gives a volume's freed space back to its disks | `storage:manage` | change |
 | `set_weekly_trim` | Asks to leave one volume out of the weekly trim, or to trim it weekly again | `storage:manage` | destructive |
 | `rebuild_volume` | Rebuilds missing copies of a detached volume now | `storage:manage` | change |
-| `preview_storage_rebalance` | Which volume copies would move to even out the disks; exclude: volumes to leave alone | `read` | read |
+| `preview_storage_rebalance` | Which volume copies would move to even out the disks; exclude: apps whose volumes are left alone, as namespace/app; follow: container moves as namespace/app:host | `read` | read |
 | `rebalance_storage` | Moves volume copies as preview_storage_rebalance planned: settings {moves, review_token, exclude} | `storage:manage` | change |
 | `preview_volume_copy_move` | Where a Longhorn volume's copies are, and which would move to disks with these tags (comma-separated), e.g. nvme | `read` | read |
 | `move_volume_copies` | Moves the copies as preview_volume_copy_move planned, while the volume stays in use: settings {volume, disk_tags, node_tags, review_token} | `storage:manage` | change |
@@ -303,11 +304,37 @@ agent follows it with `get_agent_request`.
   administrators, needs an administrator.
 - Changes that need an administrator (host access, privileged mode) are
   requests too.
+- An `edit_container` save that deletes values stored in the app's Secret is a
+  request too. The request lists those values by name (never a value): once
+  deleted, they cannot be restored. Approving reviews the edit again; if it
+  would then delete other values, nothing is saved and the agent can ask again.
+  Such an edit that also needs an administrator (host access, or an app only
+  an administrator may edit) is refused instead: it is made on the Edit page.
 - On approval Homestead **plans again as the approver** and runs only if the
   plan is unchanged. If the cluster moved on, the request ends as failed and the
   agent can ask again.
 - A request expires after **30 minutes**, and a key may have at most **10**
   waiting.
+
+### Acting without approval
+
+A key's **Act without approval** setting, in **Settings › Users and access ›
+API keys**, makes its requests run straight away. It is off for every key
+unless an administrator turns it on, and only a key that allows AI agents (MCP)
+can have it.
+
+- Each request the key files is approved the moment it is filed, **as the
+  key's maker**, with the role that person holds then. It goes through the same
+  approval as a person's: Homestead plans it again, records it, and lists it on
+  the **/agents** page as run without approval.
+- The agent is told when it connects that its destructive tools run when it
+  calls them.
+- A request the maker's role cannot approve still waits for a person. For
+  example, the maker is now an operator and the request needs an administrator.
+- With an administrator's key, this covers everything the key's scopes allow,
+  including deletes, restores, storage moves, privileged containers and
+  container commands. Turn it on only for an agent trusted with all of that.
+- The rate limits still apply: at most 5 destructive calls a minute.
 
 ## Security
 
@@ -317,7 +344,8 @@ agent follows it with `get_agent_request`.
   to addresses.
 - **Origin.** A request that carries an Origin must come from Homestead's own.
 - **Operator at most.** Whoever made the key, it never acts as an administrator.
-  Admin-only actions go through an approval.
+  Admin-only actions go through an approval, which a key set to
+  [act without approval](#acting-without-approval) gives as its maker.
 - **Scopes decide the tool list.** An agent cannot call what it cannot see.
 - **Rate limits**, per key per minute: 120 reads, 20 changes, 5 destructive.
 - **Size.** Requests are at most 256 KiB, and there are no batches.

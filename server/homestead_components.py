@@ -32,6 +32,7 @@ import urllib.error
 import urllib.parse
 
 import homestead_cache as CACHE
+import homestead_cordon as CORDON
 import homestead_fetch as FETCH
 import homestead_forced as FORCED
 import homestead_helm as HELM
@@ -44,6 +45,7 @@ import homestead_upgrade_check as UPGRADE_CHECK
 import homestead_routes
 import homestead_operator_manifests as OPERATOR_MANIFESTS
 import homestead_names as NAMES
+import homestead_validated as VALIDATED
 
 kget = ksend = None
 ktext = None            # path -> plain text: a pod's log
@@ -340,13 +342,18 @@ def network_rows(p):
 def _row(component, name, installed, kind, how, note="", extra=None):
     available, error = releases(kind) if kind else ([], "")
     target = next_step(installed, available) if how in ("helmchart", "suc", "manifests") else None
+    held, versions_note = [], ""
+    if target is not None and kind in VALIDATED.PLATFORM_PARTS:
+        # Validated versions only, as Settings > Updates says (homestead_validated).
+        target, held, versions_note = VALIDATED.platform_offer(kind, installed, available, next_step, parse)
     newest = available[0] if available else ""
     ahead = bool(newest and parse(installed) and parse(newest) > parse(installed))
     row = {"id": component, "name": name, "installed": installed, "newest": newest,
            "next": target or "", "behind": ahead, "how": how, "note": note, "error": error,
            "notes_url": NOTES[kind].format(target or newest) if kind in NOTES and (target or newest) else "",
            # More than one step to the newest: say so, as each is its own upgrade.
-           "steps_left": bool(target and newest and target != newest)}
+           "steps_left": bool(target and newest and target != newest),
+           "held": held, "versions_note": versions_note}
     row.update(extra or {})
     return row
 
@@ -579,7 +586,8 @@ def remove_plans():
 
 
 def _failed_upgrade_job():
-    """An upgrade job Kubernetes has given up on, with what its last pod said.
+    """An upgrade job Kubernetes has given up on: what the job says, and the
+    last lines its newest pod wrote, for the job's Log.
 
     Only the Job's Failed condition counts. k3s's and RKE2's upgrade replaces
     the binary and then stops the server - its own pod with it - so the first
@@ -596,26 +604,27 @@ def _failed_upgrade_job():
         node = labels.get("upgrade.cattle.io/node") or meta.get("name", "")
         why = next((c.get("message") or c.get("reason") or "" for c in conditions if c.get("type") == "Failed"), "")
         tail = _job_log_tail(meta.get("name", ""))
-        return (f"the upgrade job on {node} failed" + (f" ({why})" if why else "")
-                + (f". Its last output: {tail}" if tail else f". kubectl -n {SUC_NS} logs job/{meta.get('name', '')} shows why"))
-    return ""
+        return (f"The upgrade job on {node} failed" + (f" ({why})" if why else "")
+                + (". Its last output is in the job's Log." if tail
+                   else f". kubectl -n {SUC_NS} logs job/{meta.get('name', '')} shows why")), tail
+    return "", []
 
 
 def _job_log_tail(job, lines=8):
-    """The last lines its newest pod wrote, on one line - what to read first."""
+    """The last lines its newest pod wrote - what to read first."""
     if not ktext or not job:
-        return ""
+        return []
     try:
         pods = _items(f"/api/v1/namespaces/{SUC_NS}/pods?labelSelector=" + urllib.parse.quote(f"job-name={job}", safe=""))
         pods.sort(key=lambda p: (p.get("metadata") or {}).get("creationTimestamp") or "")
         if not pods:
-            return ""
+            return []
         text = str(ktext(f"/api/v1/namespaces/{SUC_NS}/pods/{pods[-1]['metadata']['name']}/log?tailLines={lines * 3}") or "")
     except Exception:
-        return ""
+        return []
     # The upgrade script traces every command (set -x); what it says is the rest.
     said = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("+")]
-    return " | ".join(said[-lines:])[:600]
+    return OPS.output_lines(said, keep=lines)
 
 
 def cordoned():
@@ -745,6 +754,19 @@ def _cordoned_by_upgrade(node, rows):
                for start, end, running, _step, _at in rows)
 
 
+def _cordoned_by_person(node):
+    """Whether a person pressed Cordon host on this host at or after its
+    cordon began (CORDON.PERSON_CORDON against the taint's time, less
+    CORDON_CLOCK_SKEW): they made this cordon, or took it over. A taint with
+    no time leaves nothing to tell an old record from: it counts."""
+    taken = _when(((node.get("metadata") or {}).get("annotations") or {}).get(CORDON.PERSON_CORDON))
+    if taken is None:
+        return False
+    added = next((_when(t.get("timeAdded")) for t in (node.get("spec") or {}).get("taints") or []
+                  if t.get("key") == UNSCHEDULABLE_TAINT), None)
+    return added is None or taken >= added - CORDON_CLOCK_SKEW
+
+
 def _newest_upgrade_pod():
     """When the newest pod of our Plans was made (epoch seconds), or 0."""
     newest = 0
@@ -856,6 +878,11 @@ def _claim(item, save, runs=None):
         for _ in range(WRITE_ATTEMPTS):
             node = _node(name)
             if node is None or not (node.get("spec") or {}).get("unschedulable"):
+                break
+            if _cordoned_by_person(node):
+                # Theirs now, even if this job marked it in an earlier round.
+                claimed.pop(name, None)
+                skipped[name] = "a person cordoned it on the Hosts page"
                 break
             meta = node["metadata"]
             mark = (meta.get("annotations") or {}).get(CORDON_MARK)
@@ -1159,8 +1186,9 @@ def status(item):
             if finishing and since < JOB_FINISH_WAIT:
                 return "running", 98, f"Every host runs {target}. Waiting for the upgrade job on {', '.join(finishing[:3])} to finish."
             return _end(item, ("succeeded", 100, f"Every node runs {target}"))
-        failed = _failed_upgrade_job()
+        failed, output = _failed_upgrade_job()
         if failed:
+            OPS.note_output(item, output)
             return _end(item, ("failed", int(100 * done / max(1, len(versions))), failed))
         waiting = sorted(name for name, v in versions.items() if v != target)
         if stalled:

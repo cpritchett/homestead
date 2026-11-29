@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 import urllib.error
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 import homestead_drain_blockers as DRAIN_BLOCKERS
 import homestead_history as HISTORY
+import homestead_host_os as HOST_OS
 import homestead_os_rollout as ROLLOUT
 from rebind import keep_bound
 
@@ -19,6 +21,24 @@ from rebind import keep_bound
 def node(name, ready=True, cordoned=False):
     return {"metadata": {"name": name}, "spec": {"unschedulable": cordoned},
             "status": {"conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}}
+
+
+
+# These tests are about everything in a run but its canary
+# (tests/test_os_canary.py): no host is picked as one.
+# Swapped by hand, not with mock.patch: a test here calls mock.patch.stopall().
+_PICK = []
+
+
+def setUpModule():
+    import homestead_os_canary as _CANARY
+    _PICK.append(_CANARY.pick)
+    _CANARY.pick = lambda names, own: None
+
+
+def tearDownModule():
+    import homestead_os_canary as _CANARY
+    _CANARY.pick = _PICK.pop()
 
 
 class Hosts:
@@ -102,6 +122,12 @@ class RolloutTests(unittest.TestCase):
         ROLLOUT.bind(lambda path: {"items": list(self.nodes.values())},
                      lambda force=False: {"distribution": "k3s"}, self.hosts, reboot, lambda op: self.ops.get(op),
                      lambda name, on: self.cordons.append((name, on)), lambda: own, self.data)
+
+    def resolve(self, item):
+        """The rollout's job, as the job store asks it: through the resolver register() sets."""
+        ops = SimpleNamespace(RESOLVERS={})
+        ROLLOUT.register(ops)
+        return ops.RESOLVERS["os-rollout"](item)
 
     def run_until_done(self, limit=60, on_step=None):
         for _ in range(limit):
@@ -366,11 +392,13 @@ class RolloutTests(unittest.TestCase):
         self.assertIn("not answering", rollout["message"], "the last error is kept")
         held = {name for name, on in self.hosts.holds if on}
         self.assertTrue(held)
-        self.assertEqual(held, {name for name, on in self.hosts.holds if not on},
-                         "every host's automatic updates are let go of")
+        self.assertEqual(held - {"node-2"}, {name for name, on in self.hosts.holds if not on},
+                         "every other host's automatic updates are let go of; node-2's install may still run (#1540)")
         self.assertIn("node-2", self.hosts.held, "the install may still run there: its own hold lapses by itself")
         self.assertEqual(["node-2"], self.hosts.began, "no other host was started")
-        ROLLOUT.start(now=clock + 600)   # a new rollout is no longer refused
+        with self.assertRaisesRegex(ValueError, "node-2 may still be installing"):
+            ROLLOUT.start(now=clock + 600)
+        ROLLOUT.start(now=clock + 600, only=["node-1", "node-3"])   # a new rollout of the others is no longer refused
 
     def test_a_host_whose_check_keeps_failing_ends_the_rollout_after_30_min(self):
         original = self.hosts.read
@@ -468,6 +496,51 @@ class RolloutTests(unittest.TestCase):
         self.assertNotIn("an earlier install", message)
         self.assertIn("needs attention", message)
         self.assertIn("cannot tell whether", message)
+
+    def test_a_hosts_install_output_goes_to_the_jobs_log_not_its_message(self):
+        self.hosts.upgrade_state = lambda name, run=None: {"running": True, "code": None, "active": True,
+                                                           "last": "Setting up curl (8.5.0)"}
+        ROLLOUT.start(now=1000)
+        for _ in range(6):
+            ROLLOUT.tick(now=1000)
+        rollout = ROLLOUT._load().get("rollout") or {}
+        item = {"ref": {"rollout": rollout["id"]}}
+        for _ in range(3):
+            status, _, message = self.resolve(item)
+        name = rollout["node"]["name"]
+        self.assertEqual(("running", f"Installing updates on {name}. Its latest output is in the job's Log, under Jobs."),
+                         (status, message))
+        self.assertEqual([f"{name} said Setting up curl (8.5.0)"],
+                         [step["m"] for step in item["history"] if step.get("output")], "once, however often it is asked")
+
+    def test_updates_that_did_not_start_say_so_and_the_hosts_lines_go_to_the_jobs_log(self):
+        class Host:   # the host helper, as homestead_host_os runs it: the launch printed an error, not STARTED
+            def hold(self, node, what, seconds=60, holder=""):
+                return "lease/1"
+
+            def let_go(self, node, holder):
+                pass
+
+            def run(self, node, script, timeout=60, change="", holder=""):
+                return "", "E: Could not get lock"
+
+        def begin(name, facts=None, ref=None):   # what the real launch raises
+            keep_bound(self, HOST_OS)
+            HOST_OS.bind(lambda path: {"items": []}, Host(), lambda force=False: {"distribution": "k3s"}, self.data)
+            HOST_OS.upgrade_begin(name, {"package_manager": "apt", "updates": [{"name": "curl", "security": False}],
+                                         "security": 0}, {})
+        self.hosts.upgrade_begin = begin
+        ROLLOUT.start(now=1000)
+        for _ in range(6):
+            ROLLOUT.tick(now=1000)
+        rollout = ROLLOUT._load().get("rollout") or {}
+        item = {"ref": {"rollout": rollout["id"]}}
+        _, _, message = self.resolve(item)
+        name = rollout["node"]["name"]
+        self.assertIn(f"The updates on {name} did not start, because the host did not confirm the launch. The host's output is in the job's Log", message)
+        self.assertNotIn("Could not get lock", message)
+        self.assertEqual([f"{name} said E: Could not get lock"],
+                         [step["m"] for step in item["history"] if step.get("output")])
 
     def test_a_failed_install_stops_before_the_next_host(self):
         self.hosts.codes["node-2"] = "100"

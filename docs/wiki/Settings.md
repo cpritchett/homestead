@@ -117,8 +117,70 @@ configure restarts, or review an update of one host, several or every host. Only
 administrators can change these settings or start an update. Opening Settings
 or refreshing its status installs nothing.
 
+An update of more than one host starts with one of them, the canary: the host
+with the fewest apps that is not running Homestead's leader. Once it is updated
+and restarted, the run waits a day, checking that the host is Ready, that
+Longhorn's manager, KubeVirt's handler and the node probe on it are Ready, and
+that nothing on it keeps crashing. If those checks keep passing and no new
+degraded or critical alert is raised in that day, the other hosts follow, one at
+a time. If a check fails, the run stops and the other hosts keep what they run.
+
 On Harvester, the card links to Cluster because the hosts' operating system
 is upgraded with Harvester.
+
+## Validated versions
+
+Homestead tests new kernels and platform versions (k3s, RKE2, Longhorn,
+KubeVirt and CDI) before offering them, and keeps the results in a signed
+list it downloads twice a day. **Settings → Updates → Which versions to
+install** is one choice, for the platform parts and the host kernels together:
+
+- **Validated only** (recommended) offers a version once it has passed those
+  tests. Under **Platform versions**, each part names the newer versions it
+  holds back: not tested yet, or held back with the reason when one is known to
+  break something. A new installation starts here.
+- **Newest** offers each version as soon as it is published, one minor version
+  at a time, and says so when the list knows it breaks something. An
+  installation from before this setting keeps this until an administrator
+  changes it.
+
+**Choose separately for host kernels** gives the kernels a choice of their own.
+
+Until the list covers a part, every version of it is offered, and the card says
+so. Host kernels are validated on Ubuntu 26.04 only; on other systems kernel
+updates work as before. The **Host OS** section of each host shows its running
+kernel's status, and a host running a kernel the list marks as broken raises an
+alert. Offline, Homestead uses the copy of the list built into its release, and
+a list older than 30 days is marked out of date.
+
+Some broken versions have a workaround that Homestead applies itself, and the
+list names the first release that does. From that release on, the version
+counts as validated on a host once the workaround is in place there. The host
+shows **validated with Homestead's fix**, and the version can be installed.
+Kernel 7.0.0-43 on Ubuntu 26.04 breaks KubeVirt VMs unless the AppArmor
+setting `kernel.apparmor_restrict_unprivileged_unconfined` is 0. Homestead sets
+it on hosts that run VMs from 2.8.335 on, so from that release 7.0.0-43 counts
+as validated there. An earlier release still treats it as broken.
+
+A version that breaks only VMs counts as validated on a host that runs none.
+A host runs VMs when KubeVirt schedules VMs there. Such a host shows
+**validated: no VMs here**, raises no alert, and can install the version. A host
+whose VM status Homestead could not read counts as running VMs.
+
+On Ubuntu 26.04 with host kernels on **Validated only**, once the list
+has validated a kernel for that release:
+
+- Homestead holds the packages that bring in new kernels (`linux-generic` and
+  the other kernel meta packages), `apparmor` and `linux-firmware` with
+  `apt-mark hold`, so that unattended-upgrades and plain upgrades leave them.
+  A hold made by a person is left as it is.
+- A host update Homestead runs first installs the newest validated kernel by its
+  exact version. Earlier kernels stay installed as the fallback.
+- A host running a kernel the list marks as broken shows **Boot** with the newest
+  validated kernel it has, in its **Host OS** section. Homestead sets GRUB's
+  default to that kernel, then opens the host's normal restart review.
+
+Choosing **Newest** for host kernels lets go of the holds Homestead made.
 
 ## Homestead updates
 
@@ -494,6 +556,26 @@ More than one copy needs Homestead's data on a volume every host can mount - a
 shareable (RWX) Longhorn class. On a migratable class (Harvester's default)
 Redundancy says so and offers **Move data**, which copies it to a shareable class
 and restarts Homestead once onto it.
+
+One copy of Homestead needs no shared volume, and is safer without one: a
+shared volume is served by a share-manager pod, which a restart without a drain
+can leave down, and Homestead with it. When Homestead's data is shared while one
+copy runs, or its only copy is not on the system disk, Redundancy says so and
+offers the move that fixes it. **Use a volume one host mounts** opens **Move
+data** with **Mounted by one host at a time** chosen, on the class the data is
+on now or another.
+
+A new k3s install keeps Homestead's data on `local-path`, on the system disk,
+even with Longhorn: Homestead then starts whatever state Longhorn is in. Once a
+second host can keep a Longhorn copy of it, Homestead moves its data to
+`longhorn-r2`, two copies on different hosts, by itself: the same move a person
+makes here, at a quiet moment with no jobs running and no OS update rollout. It
+is unavailable for about a minute while the data is copied and it restarts, and
+an alert says before and after what it did. The `local-path` volume is kept.
+A move that fails is said with its reason and tried again six hours later,
+three times at most. It moves only data it found on `local-path` while the
+cluster had one host, and only once: data a person puts on `local-path` later
+stays there.
 
 Homestead's data can also have more than one copy itself. On a one-host
 Longhorn cluster it keeps one. Once two hosts Longhorn stores on have room for

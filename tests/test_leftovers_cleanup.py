@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
+import homestead_cancel as CANCEL
 import homestead_disk_setup as DISK_SETUP
 import homestead_helper_sweep as SWEEP
 import homestead_imports as IMPORTS
@@ -509,6 +510,38 @@ class BackUpNowTests(BoundToFake):
         self.assertEqual(1, sum(1 for m, p, *_ in kube.writes if m == "DELETE" and "/snapshots/" in p))
         self.assertEqual("succeeded", self.job(item["id"])["status"])
 
+    def test_a_backup_flagged_for_no_progress_keeps_its_snapshot_until_cancel_removes_both(self):
+        """Past OPS.BACKUP_START_LIMIT the job needs attention but runs on:
+        Longhorn may still start the Backup and read its snapshot, so the
+        sweep leaves it. Cancel, through the public path, removes the Backup
+        and the snapshot."""
+        kube = self.fake()
+        result, item = self.start()
+        self.finish(result, state="Pending")
+        now = [float(NOW)]
+        self.enterContext(mock.patch.object(OPS, "_clock", lambda: now[0], create=True))
+        self.enterContext(mock.patch.object(OPS, "BACKUP_START_LIMIT", 600, create=True))
+        for _ in range(3):   # looks at 0, 4 and 8 minutes; the limit is 10
+            self.assertEqual("running", self.resolve(item["id"]))
+            now[0] += 240
+        self.assertEqual("running", self.resolve(item["id"]))
+        self.assertTrue(self.job(item["id"])["message"].startswith("Needs attention:"))
+        self.sweep()
+        self.assertEqual([result["snapshot"]], self.snapshots())
+        self.assertIsNotNone(kube.object(f"{BACKUP_LIST}/{result['backup']}"))
+        self.addCleanup(CANCEL.bind, *(getattr(CANCEL, name, None) for name in (
+            "kget", "ksend", "remove_workload", "tidy_restore")))
+        CANCEL.bind(KUBE.kget, KUBE.ksend)
+        # What CANCEL.register sets for a backup, as server.py registers it.
+        self.enterContext(mock.patch.dict(OPS.CANCELLERS, {"backup": (CANCEL.backup_plan, CANCEL.backup_cancel)}))
+        public = next(job for job in OPS.snapshot() if job["id"] == item["id"])
+        self.assertTrue(public["cancellable"])
+        self.assertIn(result["snapshot"], " ".join(OPS.cancel_plan(item["id"])["undo"]))
+        OPS.cancel(item["id"], {}, by="alice")
+        self.assertEqual("cancelled", self.job(item["id"])["status"])
+        self.assertIsNone(kube.object(f"{BACKUP_LIST}/{result['backup']}"))
+        self.assertEqual([], self.snapshots())
+
 
 # ---------------------------------------------------------- failed VM create
 K3S_BARE = {"harvester": False, "cdi": False}
@@ -804,7 +837,7 @@ class UnraidImportVmRefusedTests(unittest.TestCase):
         self.imp = imp
         ref = {"namespace": "lab", "phase": "convert", "name": "win", "vm": "Win", "source": "nas",
                "vm_cfg": {"name": "win"}, "disks": [{"dv": "win-disk", "bytes": 1}]}
-        return UVMS.status({"ref": ref}), ref
+        return UVMS.status({"id": "job-1", "ref": ref}), ref
 
     def test_a_refused_vm_fails_the_import_and_keeps_its_disks(self):
         (state, _, message), ref = self.status(Kube._error(422, "Invalid", "spec: invalid", VMS))
@@ -813,9 +846,35 @@ class UnraidImportVmRefusedTests(unittest.TestCase):
         self.assertIn("refused it (HTTP 422)", message)
         self.imp.commit_vm.assert_called_once()
 
-    def test_a_vm_with_no_definite_answer_is_asked_again_as_before(self):
+    def test_a_vm_with_no_definite_answer_is_asked_again_and_sent_again_only_once_none_is_there(self):
+        # The round is still asked again (the job keeps running), but the next
+        # round no longer sends the create blindly: it reads the VM first and
+        # sends again only when no VM of that name was made.
+        answers = [Kube._error(503, "Unavailable", "try later", VMS), {"metadata": {"uid": "u-1"}}]
+
+        def ksend(method, path, body=None, **_):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        def kget(path):
+            if "/virtualmachines/" in path:
+                raise Kube._error(404, "NotFound", "not found", path)
+            return {"status": {"phase": "Succeeded"}}
+        imp = mock.Mock()
+        imp.prepare_vm.side_effect = lambda cfg, platform, source: cfg
+        imp.commit_vm.side_effect = lambda prepared, send=None: send(
+            "POST", VMS, {"kind": "VirtualMachine", "metadata": {"name": "win"}})
+        UVMS.bind(imp, kget, ksend, mock.Mock(), lambda: {"harvester": False, "cdi": True})
+        item = {"id": "job-1", "ref": {"namespace": "lab", "phase": "convert", "name": "win", "vm": "Win",
+                                       "source": "nas", "vm_cfg": {"name": "win"},
+                                       "disks": [{"dv": "win-disk", "bytes": 1}]}}
         with self.assertRaises(urllib.error.HTTPError):
-            self.status(Kube._error(503, "Unavailable", "try later", VMS))
+            UVMS.status(item)
+        state, _, message = UVMS.status(item)
+        self.assertEqual(2, imp.commit_vm.call_count, "nothing was there, so it was sent again")
+        self.assertEqual("succeeded", state, message)
 
 
 if __name__ == "__main__":

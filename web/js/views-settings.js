@@ -171,7 +171,7 @@ async function viewSettings() {
   const userRows = userList.map(u => userRow(u, can("admin"), userList.length)).join("");
 
   const tab = settingsTab();
-  paint(`${UI.pageHeader(`Settings`, `Cluster policy, hardware, access, and installation information`, ``, {mobileSummary:"omit"})}
+  paint(`${UI.pageHeader(`Settings`, settingsSummary(), ``, {mobileSummary:"omit"})}
     ${UI.workspace(UI.workspaceNav(SETTINGS_SECTIONS.map(([key,label,description,,group,icon]) => ({key,label,descriptionHtml:esc(description),group,icon})),
       {label:"Settings sections",selected:tab,onSelect:key => `settingsGo(${jsArg(key)})`}),
       UI.settingsGrid(`
@@ -331,13 +331,15 @@ async function viewSettings() {
           <div><span>Cluster VIP</span><b class="mono">${esc(clusterVipText(overview, info, hostsUnread))}</b></div>
           <div><span>Hosts ready</span><b>${hostsUnread ? `<span class="dim" title="${esc(hostsUnread)}">not read</span>` : `${overview.nodes_ready}/${overview.nodes_total}`}</b></div>
           <div><span>Node probe ${tip("Homestead updates the probe together with its own release, so no manual step is needed. It is installed and removed under Cluster → Add-ons, because its drive-health part needs extra permissions.")}</span>
-            <b>${esc(probeWord(info.node_probe?.state))}</b><small>${esc(info.node_probe?.detail || "")}</small></div>
+            <b>${esc(probeWord(info.node_probe?.state))}</b><small>${esc(info.node_probe?.detail || "")}</small>
+            ${info.node_probe?.account_command && can("admin") ? `<div class="dim xs" style="margin-top:6px">One feature needs a one-time command: freeing Homestead's data volume when it is stuck after a restart. Run once, wherever you use kubectl:</div>${commandBlock(info.node_probe.account_command)}` : ""}</div>
           ${permissionsCell(info.permissions)}
         </div>
         <div class="row" style="margin-top:12px"><button class="btn sm" onclick="welcomeCheck(true)">Open setup guide</button></div>
       `, {tab:`about`, save:`app`})}
 
       ${UI.settingsCard(``, {tab:`updates`, id:`homesteadUpdateCard`})}
+      ${UI.settingsCard(``, {tab:`updates`, id:`validatedVersionsCard`})}
       ${UI.settingsCard(`
         ${UI.moduleHeader(`Platform versions`, ``, ``)}
         <div class="empty small"><span class="spin2"></span> checking platform versions</div>
@@ -367,7 +369,7 @@ const SETTINGS_LOADERS = {
   homestead: [() => replicasPaint(), () => homesteadDataPaint(), () => selfHealthPaint()],
   updates: [
     () => { if (window.homesteadUpdateCardPaint) { homesteadUpdateCardPaint(); if (!STATE.data.imageUpdates) loadImageUpdates(false, true); } },
-    () => clusterComponentsPaint(), () => window.osUpdatesCardPaint?.(),
+    () => clusterComponentsPaint(), () => window.osUpdatesCardPaint?.(), () => window.validatedVersionsPaint?.(),
   ],
   // Every host's preview at once is not cheap: only when it is to be seen.
   placement: [() => capacityForecastLoad(), () => rebalanceStatusLoad()],
@@ -663,12 +665,14 @@ window.selfDataPrepare = async () => {
 window.selfDataWatch = async index => {
   const flow = selfDataDialog, job = flow?.jobs?.[index];
   if (!job) return;
+  flow.watch?.poll?.stop();
   const watch = {}; flow.watch = watch; flow.review = null;
-  const paint = async () => {
-    if (selfDataDialog !== flow || flow.watch !== watch || !$("#selfDataFlow")) return;
+  // A poll (#983), every 3 s: none in a hidden tab, and closing the dialog cancels its read. A failed read ends it, as before.
+  const paint = async signal => {
+    if (selfDataDialog !== flow || flow.watch !== watch || !$("#selfDataFlow")) return false;
     try {
-      const state = await api("/api/self/data/prepare");
-      if (selfDataDialog !== flow || flow.watch !== watch || !$("#selfDataFlow")) return;
+      const state = await api("/api/self/data/prepare", { signal });
+      if (selfDataDialog !== flow || flow.watch !== watch || !$("#selfDataFlow")) return false;
       const current = state.preparations.find(j => j.id === job.id);
       if (!current) throw new Error("The preparation record is not available. Check the existing volumes before creating another.");
       flow.state = state; flow.selected = current;
@@ -679,10 +683,16 @@ window.selfDataWatch = async index => {
           UI.field("Copy host", `<select aria-label="Copy host" id="selfDataCopy" onchange="selfDataFinalInvalidate()">${selfDataHostOptions(state.nodes, current.node)}</select>`, { help: "This host must be able to use both volumes." }))) : ""}
         <div id="selfDataFinal"></div><div id="selfDataReviewActions">${UI.actions(UI.cancel("Close") + (current.prepared ? UI.button("Review the move", "selfDataFinalReview()", { kind: "pri" }) : UI.button("Back", "replicasMoveData()", { attrs: 'data-dialog-dismiss="true"' })) +
           (current.archivable ? UI.button("Archive record", `selfDataArchiveReview(${jsArg(current.id)})`, {attrs:'data-need="admin"'}) : ""))}</div>`;
-      if (!["succeeded", "failed", "cancelled"].includes(current.status)) setTimeout(paint, 3000);
-    } catch (e) { if (selfDataDialog === flow && flow.watch === watch && $("#selfDataFlow")) $("#selfDataFlow").innerHTML = `<p role="alert">${esc(e.message)}</p><button class="btn" onclick="replicasMoveData()">Check again</button>`; }
+      if (["succeeded", "failed", "cancelled"].includes(current.status)) return false;
+    } catch (e) {
+      if (UI.pollCancelled(signal)) return false;
+      if (selfDataDialog === flow && flow.watch === watch && $("#selfDataFlow")) $("#selfDataFlow").innerHTML = `<p role="alert">${esc(e.message)}</p><button class="btn" onclick="replicasMoveData()">Check again</button>`;
+      // Stopped, not just false: a read given up after 30 s ends the poll too.
+      watch.poll?.stop(); return false;
+    }
   };
-  await paint();
+  watch.poll = UI.poll(paint, 3000);
+  await watch.poll.first;
 };
 let selfDataArchiveDialog = null;
 window.selfDataArchiveReview = async id => {
@@ -1186,39 +1196,70 @@ window.hardwareRescan = async button => {
    Whether the parts that work in the background are working: the API it
    leans on, each loop, the node probe and Samba. Add-on controls live in Cluster. */
 const HEALTH_TONE = { ok: "ok", standby: "neutral", starting: "neutral", late: "warn", failing: "bad" };
+// Whether Homestead's health shows every check, or only those that need attention (Nov 2026 mockup).
+let SELF_HEALTH_ALL = false;
+
+/* The page's one line (Nov 2026 mockup): whether Homestead is up to date, as
+   the image check knows it, and how many of its background checks need
+   attention once they are read. */
+function settingsSummary() {
+  const update = typeof homesteadUpdates === "function" ? homesteadUpdates() : {};
+  const head = update.release ? `Homestead ${update.release} is available.` : update.report ? "Homestead is up to date." : `Homestead ${STATE.data.appSettings?.info?.version ? `v${STATE.data.appSettings.info.version}` : ""}.`.replace(" .", ".");
+  const problems = STATE.data.selfHealthProblems;
+  return UI.summary({ head: `<b>${esc(head)}</b>`, parts: [
+    update.release && { text: "Review the update", tone: "info", run: "settingsGo('updates')" },
+    problems === undefined ? null : problems ? { text: `${problems} background check${problems === 1 ? " needs" : "s need"} attention.`, tone: "warn", run: "settingsGo('about')" }
+      : { text: "Every background check is working.", note: true }] });
+}
+window.selfHealthAll = () => {
+  SELF_HEALTH_ALL = !SELF_HEALTH_ALL;
+  const list = $("#selfHealthCard .health-list"), toggle = $("#selfHealthToggle");
+  if (list) list.classList.toggle("show-all", SELF_HEALTH_ALL);
+  if (toggle) toggle.textContent = SELF_HEALTH_ALL ? "Show only what needs attention" : `Show all ${toggle.dataset.total}`;
+};
 const agoText = t => !t ? "not yet" : Date.now() / 1000 - t < 60 ? "just now" : fmtAgo(Math.round(Date.now() / 1000 - t));
 
 /* The card is read again every 15 seconds while Settings shows its section,
-   a failed read included: the next one may answer. On another section it
-   only waits, since coming back does not load the section again; leaving
-   Settings stops it, and Settings starts it again when it paints. */
-function selfHealthLater() {
-  clearTimeout(window.__selfHealthTimer);
-  window.__selfHealthTimer = setTimeout(() => {
-    if (STATE.view !== "settings") return;
-    if (settingsTab() === settingsSection("about")) selfHealthPaint(); else selfHealthLater();
-  }, 15000);
+   a failed read included: the next one may answer. On another section a turn
+   reads nothing, since coming back does not load the section again. A page
+   poll: nothing in a hidden tab, one read when it is shown (on this section),
+   stopped when Settings is left; Settings starts it again when it paints, and
+   a paint while it runs keeps the one poll. */
+let selfHealthPoll = null;
+function selfHealthFollow() {
+  if (selfHealthPoll && !selfHealthPoll.stopped) return;
+  selfHealthPoll = UI.poll(signal => settingsTab() === settingsSection("about") ? selfHealthPaint(signal) : undefined,
+    15000, { later: true, page: true });
 }
 
-async function selfHealthPaint() {
+// `signal` is the poll's own read. A card replaced while it was on its way
+// (Settings redrawn) drops the answer but keeps the poll; no card ends it.
+async function selfHealthPaint(signal) {
   const host = $("#selfHealthCard");
-  if (!host) return;
+  if (!host) return false;
   let h;
-  try { h = await api("/api/self/health"); }
+  try { h = await api("/api/self/health", signal ? { signal } : undefined); }
   catch (e) {
+    if (UI.pollCancelled(signal) || $("#selfHealthCard") !== host) return UI.pollCancelled(signal) || !$("#selfHealthCard") ? false : undefined;
     host.innerHTML = UI.moduleHeader("Homestead's health") + UI.callout("bad", "Status unavailable", esc(e.message));
-    return selfHealthLater();
+    return selfHealthFollow();
   }
+  if (UI.pollCancelled(signal) || $("#selfHealthCard") !== host) return UI.pollCancelled(signal) || !$("#selfHealthCard") ? false : undefined;
   const admin = can("admin"), probe = h.probe || {}, samba = h.samba || {}, pods = h.replicas?.pods || [];
   const metricsOn = !!STATE.data.appSettings?.metrics?.enabled;
   const auditFile = STATE.data.appSettings?.audit?.file !== false;
   STATE.data.sambaInstalled = !!samba.installed;
-  const row = (label, tone, word, detail = "", action = "") => `<div class="health-row">${UI.chip(word, tone)}
-    <div><b>${esc(label)}</b>${detail ? `<div class="dim xs">${detail}</div>` : ""}</div>${action ? `<div class="row">${action}</div>` : ""}</div>`;
+  // A check that works or is off is folded away until Show all (style.css .health-working).
+  let total = 0, working = 0;
+  const row = (label, tone, word, detail = "", action = "") => {
+    const fine = tone === "ok" || tone === "neutral";
+    total += 1; working += fine ? 1 : 0;
+    return `<div class="health-row">${UI.chip(word, tone)}
+    <div${fine ? ' class="health-working"' : ""}><b>${esc(label)}</b>${detail ? `<div class="dim xs">${detail}</div>` : ""}</div>${action ? `<div class="row">${action}</div>` : ""}</div>`;
+  };
   const problems = h.loops.filter(l => ["failing", "late"].includes(l.state)).length + (h.api.ok ? 0 : 1)
     + (probe.installed && probe.ready < probe.desired ? 1 : 0) + (samba.enabled && samba.ready < samba.desired ? 1 : 0);
-  host.innerHTML = `${UI.moduleHeader(`Homestead's health`, `Background tasks, checked every 15 seconds while this page is open`, UI.chip(problems ? `${problems} to look at` : "all well", problems ? "warn" : "ok"))}
-    <div class="health-list">
+  const rows = `
       ${row("Kubernetes API", h.api.ok ? (h.api.ms > 2000 ? "warn" : "ok") : "bad", h.api.ok ? `${h.api.ms} ms` : "no answer",
         h.api.ok ? (h.api.ms > 2000 ? "Slow to respond, so pages and actions are slow." : "Responding normally.") : esc(h.api.error || ""))}
       ${row("Homestead", "ok", `v${h.version}`, `${pods.filter(p => p.ready).length} of ${h.replicas?.desired ?? "?"} cop${(h.replicas?.desired ?? 1) === 1 ? "y" : "ies"} ready`
@@ -1259,9 +1300,16 @@ async function selfHealthPaint() {
       ${row("Metrics for Prometheus", metricsOn ? "ok" : "neutral", metricsOn ? "on" : "off",
         metricsOn ? `<span class="mono">${esc(location.origin)}/metrics</span>, read with an API key as a bearer token.`
           : "When this is on, Prometheus or an uptime checker can read Homestead's health from /metrics with an API key.",
-        admin ? `<button class="btn sm" onclick="metricsSet(${!metricsOn})">${metricsOn ? "Turn off" : "Turn on"}</button>` : "")}
-    </div>`;
-  selfHealthLater();
+        admin ? `<button class="btn sm" onclick="metricsSet(${!metricsOn})">${metricsOn ? "Turn off" : "Turn on"}</button>` : "")}`;
+  host.innerHTML = `${UI.moduleHeader(`Homestead's health`, `Background tasks, checked every 15 seconds while this page is open`, UI.chip(problems ? `${problems} to look at` : "all well", problems ? "warn" : "ok"))}
+    <p class="dim small health-shown">${working === total ? `All ${total} checks are working.` : `${working} check${working === 1 ? " is" : "s are"} working.`}
+      <button type="button" class="linkish" id="selfHealthToggle" data-total="${total}" onclick="selfHealthAll()">${SELF_HEALTH_ALL ? "Show only what needs attention" : `Show all ${total}`}</button></p>
+    <div class="health-list${SELF_HEALTH_ALL ? " show-all" : ""}">${rows}</div>`;
+  // The page's summary line counts what needs attention.
+  STATE.data.selfHealthProblems = problems;
+  const line = typeof document === "object" && typeof document.querySelector === "function" ? document.querySelector("#views .phead > div:first-child > p") : null;
+  if (line && STATE.view === "settings") line.innerHTML = settingsSummary();
+  selfHealthFollow();
 }
 window.selfHealthPaint = selfHealthPaint;
 

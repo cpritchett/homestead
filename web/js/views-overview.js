@@ -196,12 +196,13 @@ async function viewDash() {
       : stRead?.unread ? UI.callout("warn", "Storage could not be read", esc(stRead.unread))
       : '<div class="empty">Storage figures are not available yet.</div>'}
     </div>`,
+    busy: `<div class="card flat pad0 consumer-card"><div class="cardhd"><div class="ctitle">Busiest apps</div></div>${busiestTable(o.top_cpu || [], o.top_mem || [])}</div>`,
     cpu: `<div class="card flat pad0 consumer-card"><div class="cardhd"><div class="ctitle">Top CPU</div></div>${consumerTable(o.top_cpu, "cpu")}</div>`,
     memory: `<div class="card flat pad0 consumer-card"><div class="cardhd"><div class="ctitle">Top memory</div></div>${consumerTable(o.top_mem, "memory")}</div>`,
   };
 
   paint(`
-  ${UI.pageHeader(`Cluster overview`, dashboardScope(o) + dashboardAge(o), `
+  ${UI.pageHeader(`Cluster overview`, dashboardSummary(o) + dashboardAge(o), `
       <button class="btn hide-sm" onclick="Dashboard.start()">${icon("edit")}Edit dashboard</button>
       <button class="btn pri hide-sm" onclick="go('deploy')">＋ Deploy</button>
     `, {mobileSummary:"omit",actionsClass:"hide-sm"})}
@@ -256,6 +257,39 @@ function metricsNotice(rows) {
   return "";
 }
 
+/* The Dashboard's one line (Nov 2026 mockup): how many items need attention,
+   each a link to Health, or that every check is clear; with All clusters
+   picked it still says it shows this cluster only. */
+function dashboardSummary(o) {
+  if (fleetAll()) return dashboardScope(o);
+  const issues = o.health_issues || [];
+  if (!issues.length) return UI.summary({ head: `<b>Nothing needs attention.</b>`, parts: [{ text: `${o.nodes_total} host${o.nodes_total === 1 ? "" : "s"}, all checks clear.`, note: true }] });
+  return UI.summary({ head: `<b>${issues.length === 1 ? "1 item needs" : `${issues.length} items need`} attention.</b>`, parts: [
+    // The full reason is each link's tip: the line says what is wrong in a few words.
+    ...issues.slice(0, 3).map(x => ({ text: dashboardIssueWords(x), tip: String(x.reason || ""), tone: x.severity === "critical" ? "bad" : "warn", run: "HealthInsights.open('health')" })),
+    issues.length > 3 && { text: `${issues.length - 3} more`, note: true }] });
+}
+
+/* A health issue in a few words, as the mockup says it ("paperless is down",
+   "nextcloud-data is missing a copy"), from the kinds the server reports
+   (homestead_cluster.health_verdict, homestead_overview_server, weekly trim).
+   A reason it does not know reads as it is when it is short, and otherwise
+   as "needs attention", with the full reason in the link's tip. */
+function dashboardIssueWords(x) {
+  const full = String(x.name || ""), name = full.split("/").pop(), reason = String(x.reason || ""), kind = String(x.kind || "").toLowerCase();
+  const copies = reason.match(/(\d+)\/(\d+) replicas ready/);
+  if (kind === "node") return `${name} is not ready`;
+  if (kind === "disk") return full.includes("/") ? `${name} on ${full.split("/")[0]} has a drive warning` : `${name} has a drive warning`;
+  if (kind === "volume") return /faulted/i.test(reason) ? `${name} is faulted` : /still rebuilding/i.test(reason) ? `${name} is still rebuilding a copy` : `${name} is missing a copy`;
+  if (kind === "workload" && copies) return Number(copies[1]) === 0 ? `${name} is down` : `${name} has ${copies[1]} of ${copies[2]} copies ready`;
+  if (kind === "trim") return `${name}'s weekly trim failed`;
+  if (kind === "backup") return full === "backup target" ? (/no backup target/i.test(reason) ? "Backups have no target" : "The backup target cannot be reached")
+    : `${name}'s last ${/snapshot run/i.test(reason) ? "snapshot" : "backup"} failed`;
+  const rest = reason.replace(/^(node|volume|app|pod|disk|deployment|statefulset)\s+/i, "");
+  const said = /^(is|has|was|cannot|can't|does)\b/i.test(rest) ? `${name} ${rest[0].toLowerCase()}${rest.slice(1)}` : `${name}: ${rest}`;
+  return said.length <= 48 ? said : `${name} needs attention`;
+}
+
 /* Dense host summaries respond to widget width, rather than viewport width. */
 /* The dashboard reads this cluster only. With All clusters picked it says so,
    and points to Nodes, which combines them. */
@@ -296,6 +330,22 @@ function nodeAttention(n) {
   return UI.callout(h.tone === "bad" ? "bad" : "warn", h.status, `<ul class="ui-list">${lines.filter(Boolean).map(l => `<li>${esc(l)}</li>`).join("")}</ul>
     ${UI.actions(UI.button("Review in Health", "HealthInsights.open('health')"))}`);
 }
+/* A host's card on the Dashboard: what the compact summary leaves out. */
+if (typeof HOVER_CARDS === "object") HOVER_CARDS["dash-host"] = name => {
+  const n = ((STATE.data.ov || {}).nodes || STATE.data.nodes || []).find(x => x.name === name);
+  if (!n) return "";
+  const h = nodeHealth(n), known = v => typeof v === "number" && Number.isFinite(v), temp = h.ready ? nodeTemp(n) : null;
+  return UI.card({ title: n.name, chipHtml: UI.chip(h.status, h.tone === "bad" ? "bad" : h.tone === "warn" ? "warn" : "ok", { size: "slim" }), rows: [
+    ["CPU", known(n.cpu_pct) ? esc(`${n.cpu_pct}%`) : "—", "chip"],
+    ["Memory", known(n.mem_pct) ? esc(`${n.mem_pct}% · ${sizePair(n.mem_used_gb, n.mem_cap_gb)}`) : "—", "memory"],
+    ["Node filesystem", known(n.fs_pct) ? esc(`${n.fs_pct}%`) : "—", "disk"],
+    ["Network", h.ready && known(n.rx_mbps) && known(n.tx_mbps) ? esc(ratePair(n.rx_mbps, n.tx_mbps).join(" ")) : "—", "network"],
+    temp && [temp.label, esc(temp.text + (temp.extra ? ` · ${temp.extra}` : "")), "thermo"],
+    ["Pods", esc(n.pods ?? "—"), "box"],
+    ["Uptime", esc(nodeUpFor(n).replace(/^up /, "") || "—"), "clock"],
+  ], link: { label: "Open host", onclick: `nodeDetail(${JSON.stringify(n.name)})` } });
+};
+
 function dashboardNodes(nodes, display="compact") {
   const header=UI.moduleHeader("Host health", "", UI.button("Health", "HealthInsights.open('health')", {attrs:'aria-label="Review cluster health"'}));
   if(display==="detailed")return `<div class="card flat dashboard-nodes">${header}${nodeComparison(nodes,"dashboard")}</div>`;
@@ -308,15 +358,29 @@ function dashboardNodes(nodes, display="compact") {
     const live=value=>ready?value:null;
     const temp=ready?nodeTemp(n):{label:"CPU temp",text:"—",extra:""};
     const network=ready&&known(n.rx_mbps)&&known(n.tx_mbps)?ratePair(n.rx_mbps,n.tx_mbps).join(" "):"—";
+    // CPU and memory (Nov 2026 mockup); the temperature only when it needs a look - the probe
+    // waits, its reading is old, or a sensor runs warm. The rest is in the state's hover card; the name keeps its tooltip.
+    const tempNeeded=["waiting","stale","unreachable"].includes(n.probe?.state) || (temp.value!=null && tempCls(Math.max(temp.value, n.temps?.max_c || 0))!=="t-ok");
     return `<article class="node-compact-host"${clusterAttr(n)}>
       <div class="node-compact-heading">${UI.statusDot(tone,status)}<button class="linkish" onclick="nodeDetail(${jsq(n.name)})" title="${esc(n.name)}">${esc(n.name)}</button></div>
-      <div class="node-compact-state ${tone==="bad"?"t-hot":tone==="warn"?"t-warm":"dim"}">${window.hostMaintenanceChip?.(n.name)||esc(status)}</div>
-      ${percent("CPU",live(n.cpu_pct),"cpu")}${percent("Memory",live(n.mem_pct),"memory")}${percent("Node filesystem",live(n.fs_pct),"disk")}
-      ${line("Network",network,"Receive / transmit")}${line(temp.label,temp.text+(temp.extra?` · ${temp.extra}`:""),"The CPU's temperature, and the hottest sensor when it runs hotter")}
-      ${line("Pods",n.pods ?? "—")}${line("Uptime",nodeUpFor(n).replace(/^up /,"") || "—")}
+      <div class="node-compact-state ${tone==="bad"?"t-hot":tone==="warn"?"t-warm":"dim"}" tabindex="0" data-card="dash-host|${esc(n.name)}">${window.hostMaintenanceChip?.(n.name)||esc(status)}</div>
+      ${percent("CPU",live(n.cpu_pct),"cpu")}${percent("Memory",live(n.mem_pct),"memory")}
+      ${tempNeeded?line(temp.label,temp.text+(temp.extra?` · ${temp.extra}`:""),"The CPU's temperature, and the hottest sensor when it runs hotter"):""}
       ${issues.length?`<button class="node-compact-warning" onclick="HealthInsights.open('health')" title="${esc(issues.join("; "))}">${esc(issues.join("; "))}</button>`:""}
     </article>`;
   }).join("") || '<div class="empty small">No hosts reported.</div>'}</div></div>`;
+}
+
+/* The busiest apps in one table (Nov 2026 mockup): CPU as the figure, and
+   each app's memory beside where it runs, when the memory list has it. */
+function busiestTable(byCpu, byMem) {
+  const memory = new Map(byMem.map(w => [`${w.ns}/${w.name}`, w.mem_mb]));
+  return `<div class="tblwrap"><table class="tbl stack compact consumer-table"><thead><tr><th>App</th><th>CPU</th></tr></thead>
+    <tbody>${byCpu.slice(0, 5).map(w => {
+      const mem = memory.get(`${w.ns}/${w.name}`), details = [w.ns, (w.nodes || []).join(", "), mem != null ? `${workloadMemory(mem)} memory` : ""].filter(Boolean).join(" · ");
+      return `<tr class="consumer-row"><td class="consumer-identity"><b title="${esc(w.name)}">${esc(w.name)}</b><div class="consumer-meta dim" title="${esc(details)}">${esc(details || "—")}</div></td>
+        <td class="consumer-value mono" data-status title="100% equals one CPU core"><b>${workloadCpuPercent(w.cpu)}</b>${meter(Math.min(100, Number(w.cpu || 0) * 100))}</td></tr>`;
+    }).join("") || '<tr><td colspan="2"><div class="empty small">No app is using CPU yet.</div></td></tr>'}</tbody></table></div>`;
 }
 
 function consumerTable(workloads, metric) {
@@ -436,6 +500,25 @@ function nodeAddressTags(n) {
     ...vips.map(ip => `<span class="mono">${UI.chip(`Virtual IP ${ip}`, "info", { tip: `${n.name} holds the virtual IP ${ip}. If it goes down, another host takes over the address.` })}</span>`)].join(" ");
 }
 
+/* Which Homestead job holds a cordoned host (n.cordoned_by, read from the
+   jobs' cordon marks): plain words for a tip, or with html a button that
+   opens the job. "" for a person's own cordon, another tool's, or when the
+   job list could not be read: the host then shows cordoned alone. A cluster
+   shutdown that has ended is recovered with Uncordon hosts in its job, which
+   checks that every host is back and every shutdown helper has ended; the
+   Hosts page's Uncordon host checks none of that. */
+window.nodeCordonWords = (n, html = false) => {
+  const by = n.schedulable === false && n.cordoned_by;
+  if (!by) return "";
+  const open = label => `<button type="button" class="linkish" onclick="event.stopPropagation();openJob(${jsq(by.job)})">${esc(label)}</button>`;
+  const name = by.title ? `: ${html ? open(by.title) : by.title}` : "";
+  const more = html && by.job && !by.title ? ` ${open("Open job")}` : "";
+  if (by.running) return `Cordoned by a job that is still running${name}.${more}`;
+  if (!by.job) return "Cordoned by a job that has ended. Check the host, then uncordon it.";
+  const next = by.kind === "cluster-shutdown" ? "Use Uncordon hosts in the job." : "Check the job, then uncordon the host.";
+  return `Cordoned by a job that has ended${name}. ${next}${more}`;
+};
+
 /* A node at a glance. The head is the same shape on every card - name, roles
    and how long it has been up on two lines, then thirty days of uptime - so
    the meters below line up across a row; what falls to one node alone (a
@@ -459,7 +542,7 @@ function nodeCard(n) {
           <div class="dim xs" title="${esc(n.roles.join(" · "))}">${esc([n.roles.join(" · "), up].filter(Boolean).join(" · "))}</div></div>
       </div>
       <div class="row nodehead-acts" style="gap:7px">
-        ${window.hostMaintenanceChip?.(n.name) || (n.schedulable === false ? UI.chip("cordoned", "warn") : "")}
+        ${window.hostMaintenanceChip?.(n.name) || (n.schedulable === false ? UI.chip("cordoned", "warn", { tip: nodeCordonWords(n) }) : "")}
         ${n.host_os && ["warn", "bad"].includes(n.host_os.tone) ? UI.chip("host OS", n.host_os.tone === "bad" ? "bad" : "warn", { tip: n.host_os.text }) : ""}
         ${UI.chip(n.status, bad ? "bad" : "ok")}
         <button class="btn sm" onclick="event.stopPropagation();nodeActions(${jsq(n.name)})">⋯</button>
@@ -790,7 +873,8 @@ async function nodePage(name) {
         ${fact("Address", `<span class="mono">${esc((n.addresses || {}).InternalIP || "—")}</span>`)}
         ${fact("CPU", cpuSummary(n))}
         ${fact("Serves", nodeDutyTags(n) || "—")}
-        ${fact("Takes new apps", n.schedulable ? "yes" : UI.chip("no", "warn", { tip: "The host is cordoned: it takes no new apps." }))}
+        ${fact("Takes new apps", n.schedulable ? "yes" : UI.chip("no", "warn", { tip: "The host is cordoned: it takes no new apps." }) +
+          (n.cordoned_by ? ` <span class="small">${nodeCordonWords(n, true)}</span>` : ""))}
       </div>${odd.length ? `${UI.callout("warn", "", `${odd.map(c => `<b>${esc(c.type)}</b>: ${esc(c.status)}`).join(" · ")}`, { attrs: 'style="margin-top:10px"' })}` : ""}</div>`],
     ["workloads", "Apps and VMs", `${n.workloads.length} app${n.workloads.length === 1 ? "" : "s"} · ${n.vms || 0} VM${n.vms === 1 ? "" : "s"}`, `
       <div class="card flat">${UI.moduleHeader(`On this host`, `${n.pods_wl} apps · ${n.pods_sys} system components`, `${n.workloads.length ? `<button class="btn sm" data-need="admin" onclick="evacuateNode(${jsq(n.name)})">Move everything off</button>` : ""}`)}
@@ -858,13 +942,14 @@ async function nodePage(name) {
 }
 function nodePageSummary(n) {
   const h = nodeHealth(n), known = value => h.ready && value != null && value !== "";
+  const byJob = nodeCordonWords(n);
   const pair = (used, cap) => known(used) && known(cap) ? `${esc(used)}/${esc(cap)} GiB` : "—";
   return `<span class="sumitem">${UI.chip(h.status, h.tone, { tip: [n.status, ...h.issues].join(" · ") })}</span>
     <span class="sumitem">CPU <b>${known(n.cpu_pct) ? `${esc(n.cpu_pct)}%` : "—"}</b> of ${esc(n.cpu_cap ?? "—")}</span>
     <span class="sumitem">RAM <b>${pair(n.mem_used_gb, n.mem_cap_gb)}</b></span>
     <span class="sumitem" data-tip="${esc(NODE_FS_TIP)}">Node filesystem <b>${pair(n.fs_used_gb, n.fs_cap_gb)}</b></span>
     ${h.ready && nodeTemp(n).value != null ? `<span class="sumitem">${nodeTemp(n).label} <b class="${tempCls(nodeTemp(n).value)}">${esc(nodeTemp(n).text)}</b>${nodeTemp(n).extra ? ` <span class="dim xs">${esc(nodeTemp(n).extra)}</span>` : ""}</span>` : ""}
-    ${n.schedulable ? "" : `<span class="sumitem">${UI.chip("cordoned", "warn")}</span>`}
+    ${n.schedulable ? "" : `<span class="sumitem">${UI.chip(byJob ? "cordoned by a job" : "cordoned", "warn", { tip: byJob })}</span>`}
     ${window.hostMaintenanceChip?.(n.name) ? `<span class="sumitem">${window.hostMaintenanceChip(n.name)}</span>` : ""}`;
 }
 /* One section at a time, as in Settings; on a phone the list comes first. */
@@ -1094,7 +1179,9 @@ window.hardwareFeatureEdit = async id => {
   if (!(STATE.data.nodes || STATE.data.ov?.nodes)?.length) {
     try { STATE.data.nodes = await api("/api/nodes"); } catch (e) { hostsUnread = e.message; }
   }
-  const nodes = STATE.data.nodes || STATE.data.ov?.nodes || [];
+  // A feature is this cluster's: its hosts only, never a linked cluster's rows (#1211).
+  const nodes = (STATE.data.nodes || STATE.data.ov?.nodes || []).filter(n => !remoteRow(n));
+  HW_BROWSE.clear();
   childModal((id ? "Edit" : "Add") + " hardware feature", `
     <div class="f2"><div class="f"><label>Feature ID ${tip("A fixed ID used by apps, VMs and host labels. It cannot be changed after it is created.")}</label><input id="hf_id" value="${esc(old.id)}" ${id ? "disabled" : ""} placeholder="hailo-8"></div>
       <div class="f"><label>Display name</label><input id="hf_name" value="${esc(old.name)}" placeholder="Hailo-8 accelerator"></div></div>
@@ -1116,10 +1203,27 @@ window.hardwareFeatureEdit = async id => {
     ${UI.actions(`<button class="btn pri" onclick="hardwareFeatureSave(${jsq(id || "")} )">Save feature</button><button data-dialog-dismiss="true" class="btn" onclick="modalBack()">Cancel</button>`)}`, true);
   hardwareBrowseRender();
 };
-window.hardwareBrowseRender = () => {
+/* A host's devices come with its own read, not with the host list (#1211):
+   read once per host while the editor is open, again after a failure. */
+const HW_BROWSE = new Map();
+window.hardwareBrowseRender = async () => {
   const host = $("#hf_browse_node")?.value;
+  if (!host) return;
+  if (!HW_BROWSE.has(host)) {
+    HW_BROWSE.set(host, api("/api/node?name=" + encodeURIComponent(host)).then(node => ({ node }), e => ({ error: e.message })));
+    const wait = $("#hf_browse_results");
+    if (wait) wait.innerHTML = '<div class="empty small">Reading the devices on this host…</div>';
+  }
+  const read = await HW_BROWSE.get(host);
+  if ($("#hf_browse_node")?.value !== host) return;   // another host was chosen meanwhile
+  if (read.error) {
+    HW_BROWSE.delete(host);
+    const el = $("#hf_browse_results");
+    if (el) el.innerHTML = UI.callout("warn", "The devices on this host could not be read", esc(read.error));
+    return;
+  }
   const q = ($("#hf_browse_q")?.value || "").trim().toLowerCase();
-  const node = (STATE.data.nodes || STATE.data.ov?.nodes || []).find(n => n.name === host);
+  const node = read.node;
   const dev = node?.temps?.devices || {};
   const pathEntries = (dev.path_entries || (dev.paths || []).map(path => ({ path, type: "File" })))
     .map(x => ({ kind: "path", path: x.path, type: x.type || "File", search: `${x.path} ${x.type}`.toLowerCase() }));
@@ -1198,17 +1302,22 @@ async function viewNodes() {
   const [n, up] = await Promise.all([api("/api/nodes"), api("/api/nodes/uptime").catch(e => ({ unread: e.message })), loadHardwareFeatures()]);
   STATE.data.nodes = n;
   noteNodeUptime(up);
-  const layout = viewLayout("nodes");
-  paint(`${UI.pageHeader(`Hosts`, `${n.length} host${n.length === 1 ? "" : "s"} · ${n.length > 1 && layout === "rows" ? "compare health and capacity" : "health and capacity by host"}${metricsNotice(n)}`, `${layoutSwitch("nodes", "viewNodes", { phone: true })}
+  // The Nov 2026 mockup: cards on a computer, the comparison on a phone, unless
+  // a layout was chosen; the choice is in ⋯ (views-hosts.js draws the cards).
+  const layout = viewLayout("nodes", { phone: "rows" });
+  paint(`${UI.pageHeader(`Hosts`, `${hostsSummary(n)}${metricsNotice(n)}`, `
       ${moreMenu([
+        n.length > 1 && {label: layout === "rows" ? "Show as cards" : "Show as comparison", icon: layout === "rows" ? "dash" : "list", run: `setViewLayout('nodes','viewNodes',${jsq(layout === "rows" ? "cards" : "rows")})`},
         {label:"Add a host…",run:"clusterOnboarding()",need:"admin"},
         STATE.platform && !STATE.platform.harvester && {label:"OS updates",run:"osUpdates()"},
         {label:"Hardware features",run:"hardwareFeatureSettings()",need:"admin"}
       ])}
       ${n.length > 1 ? `<button class="btn" data-need="operator" onclick="balanceHosts()" data-tip="Move apps and volume copies so that hosts carry similar loads.">${icon("layers")}Balance hosts…</button>` : ""}`)}
    <div id="restartReady"></div>
-   ${layout === "cards" ? `<div class="nodegrid stagger">${n.map(nodeCard).join("")}</div>` : nodeComparison(n, "nodes", { singleCard: false })}`);
-  ready.then(answer => { const slot = $("#restartReady"); if (slot) slot.innerHTML = restartReadyNotice(answer); });
+   ${layout === "cards" ? `<div class="nodegrid hostgrid stagger">${n.map(hostCard).join("")}</div>` : nodeComparison(n, "nodes", { singleCard: false })}`);
+  // The last restart's check is said only when something is still wrong; the summary says the rest.
+  ready.then(answer => { const slot = $("#restartReady"); if (slot) slot.innerHTML = answer?.ready ? "" : restartReadyNotice(answer); });
+  hostsReadImpact(n);
 }
 
 /* ---------------- a node's own terminal ----------------

@@ -17,10 +17,12 @@ import urllib.request, urllib.parse, urllib.error
 import homestead_cancel as CANCEL
 import homestead_copy_job as COPY_JOB
 import homestead_data_copies as DATA_COPIES
+import homestead_self_data_grow as SELF_DATA_GROW
 import homestead_disks as DISKS
 import homestead_files as FILES
 import homestead_fleet as FLEET
 import homestead_host_limits as HOST_LIMITS
+import homestead_apparmor_fix as APPARMOR_FIX
 import homestead_host_os as HOST_OS
 import homestead_isos as ISOS
 import homestead_job_errors as JOB_ERRORS
@@ -386,6 +388,15 @@ def _longhorn_copies_loop():
             except Exception as error:
                 print(f"platform: Homestead's data copies not fitted: {str(error)[:160]}", flush=True)
             try:
+                # Homestead's data off local-path once a second host can keep a
+                # copy (homestead_self_data_grow): never inside the data-move
+                # fence, which the move it starts waits on.
+                note = SELF_DATA_GROW.tick()
+                if note:
+                    print(f"platform: {note}", flush=True)
+            except Exception as error:
+                print(f"platform: Homestead's data move to Longhorn not checked: {str(error)[:160]}", flush=True)
+            try:
                 note = NODE_PARITY.copies_tick()
                 if note:
                     print(f"platform: {note}", flush=True)
@@ -409,15 +420,30 @@ def _host_fix_loop():
     limits a busy node outgrows (homestead_host_limits.py), what a node that
     joined later needs to match the others (homestead_node_parity.py), the installer's
     auto-deploy files (homestead_manifests.py), and a second default storage
-    class; and VMs still holding an ISO read-only. Checked a minute after
-    starting, then every ten minutes."""
+    class; and VMs still holding an ISO read-only; and a linked clusters' key
+    change that was not finished. Checked a minute after starting, then every
+    ten minutes."""
     time.sleep(60)
     while True:
         if LEADER.is_leader():
             try:
                 with self_data_activity():
+                    # A key change made here whose key was not stored, finished.
+                    # First, so a tick below that fails cannot keep it from running.
+                    try:
+                        finished = FLEET.finish_key_change()
+                        if finished:
+                            print(f"linked clusters: {finished}", flush=True)
+                    except Exception as error:
+                        print(f"linked clusters: key change not finished: {str(error)[:160]}", flush=True)
                     for node, change in HOST_LIMITS.tick().items():
                         print(f"platform: {node}: inotify limits raised ({change})", flush=True)
+                    # VMs start on kernels that stack AppArmor profiles (homestead_apparmor_fix).
+                    try:
+                        for node, change in APPARMOR_FIX.tick().items():
+                            print(f"platform: {node}: AppArmor setting for VMs ({change})", flush=True)
+                    except Exception as error:
+                        print(f"platform: AppArmor setting not checked: {str(error)[:160]}", flush=True)
                     # A node that joined later, set up as the others are.
                     for node, change in NODE_PARITY.tick():
                         print(f"platform: {node + ': ' if node else ''}{change}", flush=True)

@@ -22,6 +22,7 @@ import json
 import re
 import contextlib
 import copy
+import functools
 import os
 import pickle
 import secrets
@@ -215,12 +216,96 @@ def transaction():
         yield Transaction()
 
 
+# A job's message and the steps of its Log are shown in the job tray, the
+# API and alerts. Text from outside Homestead in them (a disk import's status,
+# a status check's error) is shown as /api/vm-disks shows a disk import's
+# status (MASKS.strip_url_secrets) and as alerts show an error
+# (homestead_alerts' rules for values named like a password, key or token);
+# names, addresses and the reason stay. Both are best effort. Whitespace is
+# squeezed first, as the rules read words; only the first MESSAGE_READ
+# characters are read, so a long text costs no more than a short one, and a
+# text read again is looked up, not read again.
+MESSAGE_CUT = 500
+MESSAGE_READ = 4 * MESSAGE_CUT
+
+
+@functools.lru_cache(maxsize=1024)
+def _plain(text):
+    import homestead_alerts as ALERTS
+    return ALERTS._hidden_more(MASKS.strip_url_secrets(text))
+
+
+def plain_message(message):
+    """message as a job may say it: made plain (above) and cut to MESSAGE_CUT.
+    Making the result plain again never shows more of it."""
+    return _plain(MASKS.cut(MASKS.squeeze(message), MESSAGE_READ))[:MESSAGE_CUT]
+
+
+# A line that ends with a name and its separator (password:, TOKEN=, key: |):
+# its value is on the next line, so the two are one step and are made plain together.
+_NAME_ENDS = re.compile(r"[:=](?:\s*[|>][-+]?)?$")
+
+
+def output_lines(lines, keep=None):
+    """What a host or pod printed, as the lines a job's Log shows: each on one
+    line, blank ones left out, a line ending in a name and its separator joined
+    to the next; the last keep of them."""
+    out, carry = [], ""
+    for line in (part for given in lines or () for part in str(given or "").splitlines()):
+        line = " ".join(line.split())
+        if not line:
+            continue
+        line = f"{carry} {line}" if carry else line
+        carry = line if _NAME_ENDS.search(line) else ""
+        if not carry:
+            out.append(line)
+    if carry:
+        out.append(carry)
+    return out[-keep:] if keep else out
+
+
+class HostOutput(ValueError):
+    """An error of Homestead's own words (str) that came with what a host
+    printed (output: its lines). A job notes the output in its Log
+    (said_with_output); whole is the old single text, for an answer to the
+    person who asked, outside the job list."""
+    def __init__(self, sentence, output=""):
+        super().__init__(sentence)
+        self.output = output_lines(output if isinstance(output, (list, tuple)) else [output], keep=8)
+        self.whole = sentence + (": " + " ".join(self.output) if self.output else "")
+
+
+def with_output(sentence, error):
+    """A job's message that quotes error: sentence (which may hold str(error),
+    Homestead's words), carrying the output error came with, if any, for the
+    write points to put in the job's Log."""
+    lines, sentence = getattr(error, "output", None), str(sentence).rstrip(". ")
+    return HostOutput(sentence, lines) if lines else sentence + "."
+
+
+def _said(item, message):
+    """A message as a job's write points take it: an error that came with a
+    host's output (HostOutput) is its sentence, and the output goes to the Log."""
+    return said_with_output(item, message) if isinstance(message, HostOutput) else message
+
+
+def said_with_output(item, error):
+    """str(error), and where it came with a host's output, that output noted in
+    item's Log and the message saying so."""
+    lines = getattr(error, "output", None)
+    if not lines:
+        return str(error)
+    note_output(item, lines)
+    return f"{error}. The host's output is in the job's Log."
+
+
 def start(kind, title, resource, href, ref, message="Waiting for Kubernetes", unless=()):
     """Persist a newly started operation and return its public representation.
     unless: kinds of job that, while one is not finished, refuse this one -
     checked under the same lock as the start, so two loops starting in the
     same minute cannot both pass the check."""
     now = _now()
+    message = plain_message(message)
     item = {
         "id": secrets.token_hex(12), "kind": kind, "title": str(title)[:180],
         "resource": {
@@ -229,9 +314,9 @@ def start(kind, title, resource, href, ref, message="Waiting for Kubernetes", un
             "namespace": str((resource or {}).get("namespace", ""))[:253],
         },
         "href": str(href or "/")[:500], "ref": dict(ref or {}),
-        "status": "queued", "progress": 0, "message": str(message)[:500],
+        "status": "queued", "progress": 0, "message": message,
         "started_at": now, "updated_at": now, "finished_at": "",
-        "history": [{"t": now, "s": "queued", "p": 0, "m": str(message)[:240]}],
+        "history": [{"t": now, "s": "queued", "p": 0, "m": message[:240]}],
     }
     with _lock:
         items = _read()
@@ -429,6 +514,8 @@ def _public(item):
     out = {key: value for key, value in item.items()
            if key not in ("ref", "cancel_started", "previous_status", "history", "_legacy_store", "cancel_request", "cancel_record",
                           CADENCE.KEY, ERRORS.KEY)}
+    if "message" in out:            # one saved before messages were made plain, or written directly
+        out["message"] = plain_message(out["message"])
     # Every job still going can be cancelled unless its kind refuses (the same
     # refusals _plan_for gives; they read only the job). What cancelling does
     # is asked for separately, as it reads Kubernetes and the tray is polled often.
@@ -594,19 +681,40 @@ def _recovery_needed(item):
 HISTORY_KEEP = 40
 
 
-def _note(item, status, progress, message):
+def _note(item, status, progress, message, limit=240):
+    message = plain_message(_said(item, message))
     history = item.setdefault("history", [])
-    if history and (history[-1].get("m"), history[-1].get("s")) == (message, status):
+    said = next((step for step in reversed(history) if not step.get("output")), None)   # output noted since is no new step
+    if said and (said.get("m"), said.get("s")) == (message, status):
         return
-    history.append({"t": _now(), "s": status, "p": progress, "m": str(message or "")[:240]})
+    history.append({"t": _now(), "s": status, "p": progress, "m": str(message or "")[:limit]})
     del history[:-HISTORY_KEEP]
 
 
+def note_output(item, lines):
+    """Lines the work of a job printed (a pod's or a host's), as steps of its
+    Log marked "output", each made plain and noted once. Its message stays a
+    sentence of Homestead's own that says where they are: what a host or pod
+    printed goes to the Log, not to the message. Returns whether any line was new."""
+    history = item.setdefault("history", [])
+    seen = {step.get("m") for step in history if isinstance(step, dict)}
+    added = False
+    for line in output_lines(lines):
+        text = plain_message(line)[:240]
+        if text and text not in seen:
+            history.append({"t": _now(), "s": item.get("status") or "running", "p": item.get("progress", 0),
+                            "m": text, "output": True})
+            seen.add(text)
+            added = True
+    del history[:-HISTORY_KEEP]
+    return added
+
+
 def _finish(item, status, progress, message):
+    message = plain_message(_said(item, message))
     changed = (item.get("status"), item.get("progress"), item.get("message")) != (
         status, progress, message)
-    item.update(status=status, progress=max(0, min(100, int(progress or 0))),
-                message=str(message or "")[:500])
+    item.update(status=status, progress=max(0, min(100, int(progress or 0))), message=message)
     _note(item, item["status"], item["progress"], item["message"])
     if status in TERMINAL and not item.get("finished_at"):
         item["finished_at"] = _now()
@@ -748,6 +856,59 @@ def _vm_disk_import(item):
     return "running", progress, message
 
 
+# A backup Longhorn has not started (no state yet, Pending, or in progress at
+# 0 %) is marked as needing attention after this long with no progress: a
+# queue behind Longhorn's concurrent-backup limit fits, and a stuck one is seen
+# the same day. It keeps running, and so its guards and its Cancel.
+BACKUP_START_LIMIT = 12 * 3600
+_NOT_STARTED = ("", "pending", "inprogress")
+# What Longhorn's Backup status shows of an upload in motion. progress is a
+# whole percent, so a large first backup can sit at 0 for a long time; the
+# sizes are counted too in case Longhorn fills them in as it goes.
+_MOVING = ("progress", "newlyUploadDataSize", "reUploadedDataSize")
+_clock = time.time   # a seam for the tests
+
+
+def _backup_waited(ref, seen):
+    """How long this backup has waited with no sign of movement, counting only
+    the time the jobs loop was looking. A gap in looking (Homestead down, the
+    clock stepped) pauses the wait: it says nothing about Longhorn, and a
+    Homestead that restarts often must still reach the limit. The look is
+    folded in at most once per LAST_EVERY, so the job is not written every round."""
+    now = _clock()
+    wait = ref.get("backup_wait") if isinstance(ref.get("backup_wait"), dict) else {}
+    watched, last = wait.get("watched"), wait.get("last")
+    if wait.get("seen") != seen or not isinstance(watched, (int, float)) or not isinstance(last, (int, float)):
+        watched, last = 0, now
+    elif last > now or now - last > ERRORS.GAP:
+        last = now
+    elif now - last >= ERRORS.LAST_EVERY:
+        watched, last = watched + now - last, now
+    ref["backup_wait"] = {"watched": watched, "last": last, "seen": seen}
+    return watched + (now - last)
+
+
+def _backup_not_started(ref, state, progress, status):
+    """The needs-attention answer for a backup that has not moved in time, or
+    None. It stays running: a backup may still be reading its snapshot, and
+    Cancel (homestead_cancel.backup_cancel) is the reviewed way to remove the
+    waiting Backup and its snapshot. Nothing is written to Longhorn here."""
+    if state not in _NOT_STARTED or (state == "inprogress" and progress > 0):
+        ref.pop("backup_wait", None)
+        return None
+    seen = [state, *(str(status.get(key, "") or "") for key in _MOVING)]
+    if _backup_waited(ref, seen) < BACKUP_START_LIMIT:
+        return None
+    messages = status.get("messages") if isinstance(status.get("messages"), dict) else {}
+    said = ". ".join(" ".join(str(text).split()).rstrip(".") for text in messages.values() if str(text).strip())[:240]
+    cause = (f"Longhorn says: {said.rstrip('.')}." if said else
+             "Longhorn gives no reason. This happens when the volume cannot be attached for the backup.")
+    return ("running", progress,
+            f"Needs attention: the backup has made no progress for {BACKUP_START_LIMIT // 3600} hours. {cause} "
+            "The job stays open because Longhorn may still start the backup and read its snapshot. "
+            "Cancel removes the waiting backup and its snapshot. Back up again once the cause has cleared.")
+
+
 def _backup(item):
     ref = item["ref"]
     obj = kget(f"/apis/longhorn.io/v1beta2/namespaces/{ref['namespace']}/backups/{ref['name']}")
@@ -765,7 +926,7 @@ def _backup(item):
         return "succeeded", 100, "Backup complete"
     if state in ("error", "failed", "unknown"):
         return "failed", progress, status.get("error") or f"Longhorn reports this backup as {state} and gave no detail"
-    return "running", progress, f"Backup {state or 'pending'}"
+    return _backup_not_started(ref, state, progress, status) or ("running", progress, f"Backup {state or 'pending'}")
 
 
 def _volume_restore(item):
@@ -793,10 +954,11 @@ def _volume_restore(item):
     if volume is None:
         return "running", 16, "Waiting for Longhorn to create the volume"
     status = volume.get("status", {}) or {}
-    for condition in status.get("conditions", []) or []:
-        if condition.get("type") == "Scheduled" and condition.get("status") == "False":
-            detail = condition.get("message") or condition.get("reason")
-            return "failed", 18, detail or "Longhorn cannot schedule the restored volume"
+    # Longhorn restores onto the copies it could place and adds the rest later:
+    # not every copy placed fails the job only when no copy was placed at all.
+    unplaced = next(((c.get("message") or c.get("reason") or "Longhorn cannot schedule the restored volume")
+                     for c in status.get("conditions", []) or []
+                     if c.get("type") == "Scheduled" and c.get("status") == "False"), "")
     robustness = str(status.get("robustness", "") or "").lower()
     if robustness == "faulted":
         return "failed", 20, "The restored Longhorn volume is faulted"
@@ -814,6 +976,15 @@ def _volume_restore(item):
     errors = [str(row.get("error")) for row in restore_rows if row.get("error")]
     if errors:
         return "failed", min([int(row.get("progress", 0) or 0) for row in restore_rows] or [20]), errors[0]
+    # Read once, and only when a decision below needs them; None: not read.
+    replicas = (_volume_replicas(volume_name)
+                if (unplaced and not restore_rows) or robustness == "degraded" else None)
+    # Longhorn sets restoreInitiated before it works out Scheduled, so only the
+    # copies tell "none placed" (fail now) from "some placed" (follow the
+    # restore). Unread, the job waits rather than fail on a guess.
+    if unplaced and not restore_rows and replicas is not None and not any(
+            (r.get("spec") or {}).get("nodeID") and not (r.get("spec") or {}).get("failedAt") for r in replicas):
+        return "failed", 18, unplaced
     restoring = any(bool(row.get("isRestoring")) for row in restore_rows)
     progresses = [int(row.get("progress", 0) or 0) for row in restore_rows]
     restore_progress = min(progresses) if progresses else 0
@@ -840,13 +1011,45 @@ def _volume_restore(item):
         return "succeeded", 100, f"Restored PVC {namespace}/{name} is bound. Longhorn completed the restore"
     if restored and phase == "Bound" and robustness == "healthy":
         return "succeeded", 100, f"Restored PVC {namespace}/{name} is bound and healthy"
+    if completed and phase == "Bound" and robustness == "degraded":
+        # Finished is what Longhorn says: the missing copies are Longhorn's to add,
+        # and the volume shows as degraded until it has.
+        return "succeeded", 100, f"Restored PVC {namespace}/{name} is bound.{_copies_so_far(volume, replicas)}"
+    why = f". Longhorn has not placed all volume copies yet: {unplaced[:200]}" if unplaced else ""
     if restoring or restore_progress:
-        return "running", operation_progress, f"Restoring backup data · {restore_progress}%"
+        return "running", operation_progress, f"Restoring backup data · {restore_progress}%{why}"
     if restored:
-        return "running", 96, f"Data restored. Waiting for {robustness or 'healthy'} volume copies."
+        return "running", 96, f"Data restored. Waiting for {robustness or 'healthy'} volume copies{why or '.'}"
     if status.get("restoreInitiated"):
-        return "running", 20, "Longhorn initialized the backup restore"
-    return "running", 18, "Waiting for Longhorn restore engines"
+        return "running", 20, f"Longhorn initialized the backup restore{why}"
+    return "running", 18, f"Waiting for Longhorn restore engines{why}"
+
+
+def _volume_replicas(volume_name):
+    """Longhorn's replicas (copies) of a volume, or None when they cannot be read."""
+    selector = urllib.parse.quote(f"longhornvolume={volume_name}", safe="")
+    try:
+        return kget("/apis/longhorn.io/v1beta2/namespaces/longhorn-system/replicas"
+                    f"?labelSelector={selector}").get("items", [])
+    except Exception:
+        return None
+
+
+def _copies_so_far(volume, replicas):
+    """What a restore that ended degraded says about its copies, from the same
+    read of the replicas the job decided on."""
+    rest = " Longhorn adds the rest when a host can take them."
+    wanted = int((volume.get("spec") or {}).get("numberOfReplicas") or 0)
+    if replicas is None or not wanted:
+        return " Not every volume copy is placed yet." + rest
+    healthy = sum(1 for r in replicas if (r.get("spec") or {}).get("healthyAt")
+                  and not (r.get("spec") or {}).get("failedAt")
+                  and (r.get("status") or {}).get("currentState") == "running")
+    if healthy >= wanted:
+        return ""   # Longhorn finished the last copy since the volume was read
+    if not healthy:
+        return " Not every volume copy is placed yet." + rest
+    return f" {healthy} of {wanted} volume copies {'is' if healthy == 1 else 'are'} ready so far." + rest
 
 
 def _image_cleanup(item):
@@ -973,7 +1176,7 @@ def _refresh(item):
         return _resolver_failed(item, f"HTTP {error.code}", f"Status temporarily unavailable (HTTP {error.code})",
                                 before)
     except Exception as error:
-        return _resolver_failed(item, error, f"Status temporarily unavailable: {error}", before)
+        return _resolver_failed(item, error, f"Status temporarily unavailable: {_said(item, error)}", before)
     ERRORS.clear(item)
     return changed or json.dumps(item, sort_keys=True, default=str) != before
 
@@ -1190,7 +1393,11 @@ def _tidy_job_locks(now):
 # the store's lock, as before; more kinds move here once their requests that
 # change a running job are checked.
 # The weekly trim (homestead_weekly_trim) waits up to 60 s on Longhorn per step.
-OUTSIDE_LOCK = {"host-os", "host-bond", "host-bridge", "workload-copy", "weekly-trim"}
+# A host console job (homestead_host_console) runs a script on its host for up
+# to 240 s. It has no canceller or resume: a cancel only stops tracking it, once
+# its step has ended. A step whose result is dropped runs the script again,
+# which is safe: installing or removing the console twice ends the same way.
+OUTSIDE_LOCK = {"host-os", "host-bond", "host-bridge", "workload-copy", "weekly-trim", "host-console"}
 _resolving = threading.local()
 
 
@@ -1266,7 +1473,7 @@ def _resolve_outside(operation_id):
         return False
 
 
-_HOST_KINDS = {"host-os", "host-bond", "host-bridge"}
+_HOST_KINDS = {"host-os", "host-bond", "host-bridge", "host-console"}
 
 
 def step_claims(item):
@@ -1761,7 +1968,15 @@ def _apply_cancel(operation_id):
                 _write(items)
                 advance_soon()
                 return True
-            match.update(updated_at=_now(), message=f"Cancel not applied: {error}"[:500])
+            refused = f"Cancel not applied: {error}"[:500]
+            if match.get("status") in TERMINAL:
+                # The step it waited for ended the job: its message is the job's
+                # result and stays. The refusal goes in the job's log.
+                # Whole, as the message would have had it: the log is the only place it is said.
+                _note(match, match["status"], match.get("progress", 0), refused, limit=500)
+                match["updated_at"] = _now()
+            else:
+                match.update(updated_at=_now(), message=refused)
             _write(items)
             return True
         before = _mark_cancelling(match, plan, chosen, request.get("by", ""))
@@ -1965,8 +2180,16 @@ LOGGERS = {}
 def diagnostic_summaries(operation_ids):
     """Read saved job evidence without polling resolvers or opening consoles."""
     with _lock:
-        return [{key: copy.deepcopy(row.get(key)) for key in ("id", "kind", "title", "status", "message", "history")}
+        return [{key: copy.deepcopy(row.get(key)) for key in ("id", "kind", "title", "status")}
+                | {"message": None if row.get("message") is None else plain_message(row["message"]),
+                   "history": None if row.get("history") is None else _plain_steps(row)}
                 for row in _read() if row.get("id") in operation_ids][:10]
+
+
+def _plain_steps(item):
+    """The steps of a job's log, each message plain (one saved before they were made so)."""
+    return [{**step, "m": plain_message(step["m"])} if isinstance(step, dict) and "m" in step else copy.deepcopy(step)
+            for step in item.get("history") or []]
 
 
 def log(operation_id, see_values=True):
@@ -1988,7 +2211,7 @@ def log(operation_id, see_values=True):
         if (source.pop("helm_values", False) or item.get("kind") == "helm") and not see_values and source.get("text"):
             source.update(text="", note=f"Helm's output can show the chart's values, so it needs the "
                                         f"{MASKS.reveal_role()} role.")
-    return {**_public(item), "history": item.get("history") or [], "sources": sources}
+    return {**_public(item), "history": _plain_steps(item), "sources": sources}
 
 
 # The recovery reviews of a stopped job, asked from the job tray: server.py's
@@ -2007,7 +2230,7 @@ def _recover(kind, step):
         import homestead_vm_mutation_recovery as VM_MUTATION_RECOVERY
         import homestead_vm_power_recovery as VM_POWER_RECOVERY
         ops = sys.modules[__name__]
-        what = request.body.get("id", "") if step == "preview" else request.body
+        what = request.body.get("id", "") if step in ("preview", "removal_preview") else request.body
         if kind == "storage":
             return getattr(STORAGE_RECOVERY, step)(what, ops, _recovery["read"], request.user, _recovery["helper"],
                                                    _recovery["restart"], runtime_check=_recovery["runtime"])
@@ -2040,6 +2263,8 @@ ROUTES = {
     ("POST", "/api/operations/power-recovery/resolve"): ("admin", _recover("power", "resolve")),
     ("POST", "/api/operations/vm-recovery/preview"): ("admin", _recover("vm", "preview")),
     ("POST", "/api/operations/vm-recovery/resolve"): ("admin", _recover("vm", "resolve")),
+    ("POST", "/api/operations/vm-recovery/removal-preview"): ("admin", _recover("vm", "removal_preview")),
+    ("POST", "/api/operations/vm-recovery/remove"): ("admin", _recover("vm", "remove")),
     ("POST", "/api/operations/storage-recovery/preview"): ("admin", _recover("storage", "preview")),
     ("POST", "/api/operations/storage-recovery/act"): ("admin", _recover("storage", "act")),
     ("GET", "/api/operations"): ("viewer", lambda request: snapshot()),

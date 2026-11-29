@@ -14,6 +14,17 @@
     "harvester-node2": [],
     "harvester-node3": [demoOsPackage("openssl", true), demoOsPackage("vim")],
   };
+  // Why an update would leave Homestead's own host unrestarted: the one sentence
+  // (restart_refusal) and the same reasons as parts (restart_reasons, #1494).
+  const DEMO_OS_REFUSAL = "some workloads have no other host to run on; a volume has its only healthy copy on this host: "
+    + "lab/nextcloud-data, lab/paperless-data (the settings do not accept that)";
+  const DEMO_OS_SETTING = '"Restart a host even when a volume has its only healthy copy there" in the Host updates settings';
+  const DEMO_OS_REASONS = [
+    { kind: "stranded", text: "1 workload has no other host to run on.", count: 1, names: ["lab/paperless"],
+      clears: "Only a person can accept stopping it, in this host's Restart host… review." },
+    { kind: "single-copy", text: "2 volumes have their only healthy copy on this host.", count: 2, names: ["lab/nextcloud-data", "lab/paperless-data"],
+      clears: `Turn on ${DEMO_OS_SETTING}, or wait until Longhorn has rebuilt copies on two other hosts.` },
+  ];
   // What would keep a host from draining (homestead_drain_blockers' rows), one of each kind.
   const demoDrainBlockers = node => {
     const there = "harvester-node2", row = (id, kind, what, why, fix, extra = {}) =>
@@ -21,12 +32,12 @@
     return [
       ...(window.__demoOrphansRemoved ? [] : [row(`engine-orphans:${node}`, "engine-orphans",
         `2 Longhorn orphan records on ${node} for volumes pvc-demo-frigate, pvc-demo-ha, now running on ${there}`,
-        `Each record keeps a leftover engine process on ${node}'s instance-manager. Longhorn keeps the instance-manager, and its disruption budget at 0, while it still runs engines, so the drain cannot evict it.`,
+        `Each record keeps a leftover engine process on ${node}'s instance-manager. Longhorn keeps the instance-manager, and its disruption budget at 0, while it still runs engines, so the drain cannot evict it. Longhorn does not remove records of leftover processes by itself on this cluster (its orphan-resource-auto-deletion setting does not include instance).`,
         `Remove these orphan records in the restart review: Longhorn then stops the leftover processes. The volumes keep running on ${there}.`,
         { can_remove: true, records: ["pvc-demo-frigate", "pvc-demo-ha"].map((volume, i) => ({ name: `orphan-demo-${i + 1}`,
           uid: `demo-orphan-uid-${i + 1}`, resourceVersion: String(6001 + i), engine: `${volume}-e-0`, engine_node: there })) })]),
       row(`other-orphans:${node}`, "other-orphans", `1 other Longhorn orphan record on ${node}: replica-data pvc-demo-paperless-a1b2c3d4`,
-        `Longhorn keeps what an orphan record names on ${node} until the record is removed; an instance record can keep ${node}'s instance-manager from stopping.`,
+        `Longhorn keeps what an orphan record names on ${node} until the record is removed. An instance record can keep ${node}'s instance-manager from stopping. Longhorn does not remove records of leftover volume data by itself on this cluster (its orphan-resource-auto-deletion setting does not include replica-data).`,
         "Check each in Longhorn before removing it. An instance record whose volume runs elsewhere and is healthy can go; removing a replica-data record deletes an on-disk copy of the volume's data, which may be its last copy, so remove one only once the volume is healthy on other hosts."),
       row(`engines-elsewhere:${node}`, "engines-elsewhere",
         `${node}'s Longhorn instance-manager still lists engine pvc-demo-paperless-e-0 (now on ${there}), which no longer runs on ${node}`,
@@ -379,7 +390,8 @@
     return 0;
   };
   // A logo the demo can show without fetching anything: the app's initial on a colour.
-  const demoLogo = (letter, hue) => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="hsl(${hue} 52% 42%)"/><text x="32" y="43" font-family="sans-serif" font-size="30" font-weight="700" fill="#fff" text-anchor="middle">${letter}</text></svg>`)}`;
+  // base64, as an older Homestead sent a picture inside a row: a saved demo logo stays drawn.
+  const demoLogo = (letter, hue) => `data:image/svg+xml;base64,${btoa(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="hsl(${hue} 52% 42%)"/><text x="32" y="43" font-family="sans-serif" font-size="30" font-weight="700" fill="#fff" text-anchor="middle">${letter}</text></svg>`)}`;
   const demoLogoCatalogue = () => workloads.filter(w => !w.platform && (w.images || [])[0]).flatMap((w, i) => [
     { name: w.name.replace(/(^|-)([a-z])/g, (_, dash, c) => (dash ? " " : "") + c.toUpperCase()), icon: demoLogo(w.name[0].toUpperCase(), (i * 47) % 360), repo: w.images[0], key: `${w.name}|${w.images[0]}` },
     { name: `${w.name}-alt`, icon: demoLogo(w.name[0].toUpperCase(), (i * 47 + 180) % 360), repo: `example/${w.name}-alt`, key: `${w.name}-alt|example` }]);
@@ -436,8 +448,8 @@
     // Homestead itself: its Stop asks first, since it takes this page with it.
     { name: "homestead", ns: "lab", kind: "Deployment", group: "Homestead", self: true, platform: "Homestead", homestead: "self", desired: 1, ready: 1, uptime: 86400,
       cpu: 0.04, mem_mb: 88, nodes: ["harvester-node1"], hardware: [],
-      images: ["ghcr.io/homestead-lab/homestead:2.8.335-dev.16"], ports: [{ port: 8088, ip: "192.0.2.242" }],
-      pod_count: 1, container_count: 1, pods: [pod("homestead", "harvester-node1", "ghcr.io/homestead-lab/homestead:2.8.335-dev.16")] },
+      images: ["ghcr.io/homestead-lab/homestead:2.9.1-dev.6"], ports: [{ port: 8088, ip: "192.0.2.242" }],
+      pod_count: 1, container_count: 1, pods: [pod("homestead", "harvester-node1", "ghcr.io/homestead-lab/homestead:2.9.1-dev.6")] },
     { name: "homestead-smb", ns: "lab", kind: "Deployment", group: "Homestead", managed_smb: true, platform: "Homestead", homestead: "smb",
       desired: 1, ready: 1, uptime: 86400, cpu: 0.01, mem_mb: 40, nodes: ["harvester-node2"], hardware: [],
       images: ["dperson/samba:latest"], ports: [{ port: 445, ip: "192.0.2.245" }],
@@ -806,7 +818,7 @@
       capacity: {blocked:false, blockers:[], warnings:[], nodes:[], fingerprint:"demo"}},
     "/api/settings": { thresholds: { cpu: { warning: 70, critical: 88 }, memory: { warning: 70, critical: 88 }, disk: { warning: 75, critical: 90 }, temperature: { warning: 70, critical: 85 } }, smart: { temperature: { warning: 55, critical: 65 }, reallocated_warning: 1, pending_critical: 1, uncorrectable_critical: 1, notify_failures: true }, updates: { policy: "approval_required", notify_available: true, notify_failures: true, maintenance: { days: [0, 1, 2, 3, 4, 5, 6], start: "02:00", duration_minutes: 120 } }, placement: { rebalance: "suggest", mode: "standby", standby_nodes: ["harvester-node3"] }, site_name: "Main site", mcp: { enabled: true }, metrics: { enabled: false }, restore_swap: { keep_days: 7 },
       audit: { file: true },
-      info: { version: "2.8.335-dev.16", namespace: "lab", storage_class: "longhorn-r2", vip: "192.0.2.242",
+      info: { version: "2.9.1-dev.6", namespace: "lab", storage_class: "longhorn-r2", vip: "192.0.2.242",
         kubernetes: "v1.32.4+rke2r1",
         node_probe: { state: "updated", detail: "homestead-nodeprobe updated to this release's scripts" },
         permissions: { state: "current", detail: "homestead has everything this release uses" } } },
@@ -865,7 +877,12 @@
       const report = demoPorts();
       const node = url.searchParams.get("node");
       return node ? report.hosts[node] || { node, available: false, ports: [], conditions: [], reason: "No node probe answers on this host." } : report;
-    }, "/api/node": url => nodes.find(n => n.name === url.searchParams.get("name")) || {},
+    }, "/api/node": url => {
+      const host = nodes.find(n => n.name === url.searchParams.get("name")) || {};
+      // A host an ended cluster upgrade left cordoned (scripts/audit_pages.mjs, node-page-cordoned-by-job).
+      const by = window.__demoCordonedByJob;
+      return by && by.node === host.name ? { ...host, schedulable: false, cordoned_by: by.holder } : host;
+    },
     // A host's own OS, as the leader reads it on k3s and RKE2 (host-os.js).
     // Homestead's own services, on node addresses until put on a virtual IP (views-network.js).
     "/api/self/address": { on_vip: false, url: "", shared_vip: "192.0.2.242", components: [
@@ -933,7 +950,8 @@
       return { restart_policy: "when-needed", single_copy: false, blocked: window.__demoOsRun ? "An OS update is already running. It must end first." : "", review_token: "demo",
         hosts: names.map(node => { const updates = DEMO_OS_WAITING[node] || []; return { node, ready: true, updates, security: updates.filter(u => u.security).length,
           reboot: node === "harvester-node2", reboot_for: node === "harvester-node2" ? "linux-image-6.8.0-90-generic" : "", at: Math.floor(Date.now() / 1000) - 15660,
-          homestead_here: node === own, restart_refusal: node === own ? "some workloads have no other host to run on" : "", restart_unread: "", busy: "" }; }) };
+          homestead_here: node === own, restart_refusal: node === own ? DEMO_OS_REFUSAL : "", restart_reasons: node === own ? DEMO_OS_REASONS : [],
+          restart_unread: "", busy: "" }; }) };
     },
     "/api/os-updates/start": (url, init) => {
       const nodes = JSON.parse(init?.body || "{}").nodes || ["harvester-node2", "harvester-node3", "harvester-node1"];
@@ -947,7 +965,16 @@
       const name = url.searchParams.get("name") || "harvester-node1", at = Math.floor(Date.now() / 1000) - 5400, gb = 1024 ** 3;
       const updates = [["libc6", true], ["openssl", true], ["linux-image-6.8.0-86-generic", true], ["tzdata", false], ["curl", false], ["python3.12", false]]
         .map(([pkg, security]) => ({ name: pkg, security }));
-      const facts = { os: "Ubuntu 24.04.3 LTS", id: "ubuntu", version: "24.04", kernel: "6.8.0-85-generic", uptime_s: 1728000,
+      // On k3s, Ubuntu 26.04: one host on a validated kernel, one on 7.0.0-43 (known to break VMs), one not yet validated.
+      const k3s = demoPlatform !== "harvester", n = name.slice(-1);
+      const kernel = !k3s ? "6.8.0-85-generic" : n === "1" ? "7.0.0-38-generic" : n === "2" ? "7.0.0-43-generic" : "7.0.0-44-generic";
+      const kernelStatus = !k3s ? { status: "not-covered", kernel, key: "ubuntu-24.04-amd64" }
+        : n === "1" ? { status: "validated", kernel, key: "ubuntu-26.04-amd64", tested: "2026-11-02" }
+        : n === "2" ? { status: "bad", kernel, key: "ubuntu-26.04-amd64", affects: ["kubevirt"],
+            reason: "AppArmor stacks unprivileged profile changes, so QEMU in KubeVirt cannot signal its own threads and every VM exits at start" }
+        : { status: "untested", kernel, key: "ubuntu-26.04-amd64" };
+      const facts = { os: k3s ? "Ubuntu 26.04.1 LTS" : "Ubuntu 24.04.3 LTS", id: "ubuntu", version: k3s ? "26.04" : "24.04", kernel, uptime_s: 1728000,
+        kernel_status: kernelStatus, kernel_fallback: k3s && n === "2" ? "7.0.0-38-generic" : "",
         package_manager: "apt", lists_at: at - 30000, updates, security: 3, reboot: name === "harvester-node2",
         reboot_for: name === "harvester-node2" ? "linux-image-6.8.0-85-generic" : "", failed_units: [], ntp: true,
         root_total_gb: 97.9, root_used_pct: 41, upgrading: false,
@@ -1176,13 +1203,13 @@
       { name: "staging", url: "http://192.0.2.252:8088", user: "admin", added: "2026-05-02 18:40" }],
     "/api/move/clusters/check": (url, init) => {
       const name = JSON.parse(init?.body || "{}").name;
-      if (name === "dr-site") return { name, version: "", protocol: null, local_version: "2.8.335-dev.16", local_protocol: 1,
+      if (name === "dr-site") return { name, version: "", protocol: null, local_version: "2.9.1-dev.6", local_protocol: 1,
         state: "unreachable", message: "could not reach dr-site: no answer from http://192.0.2.251:8088" };
-      if (name === "staging") return { name, version: "2.8.190", protocol: 1, local_version: "2.8.335-dev.16",
+      if (name === "staging") return { name, version: "2.8.190", protocol: 1, local_version: "2.9.1-dev.6",
         local_protocol: 1, state: "differs", compatible: true,
-        message: "staging runs 2.8.190 and this one 2.8.335-dev.16. Moves work between them, and this Homestead is the newer of the two." };
-      return { name, version: "2.8.335-dev.16", protocol: 1, local_version: "2.8.335-dev.16", local_protocol: 1,
-        state: "same", compatible: true, message: "Both run Homestead 2.8.335-dev.16." };
+        message: "staging runs 2.8.190 and this one 2.9.1-dev.6. Moves work between them, and this Homestead is the newer of the two." };
+      return { name, version: "2.9.1-dev.6", protocol: 1, local_version: "2.9.1-dev.6", local_protocol: 1,
+        state: "same", compatible: true, message: "Both run Homestead 2.9.1-dev.6." };
     },
     "/api/move/clusters/add": [], "/api/move/clusters/remove": [],
     // branch is ready to move from; staging has no backup storage yet.
@@ -1197,7 +1224,7 @@
     "/api/move/clusters/storage": { ok: true, detail: "backup storage is starting on staging at http://192.0.2.244:9000" },
     "/api/move/inventory": { namespace: "lab", movable: 2, workloads: [] },
     "/api/move/remote": { cluster: "branch", url: "http://192.0.2.250:8088",
-      namespace: "lab", version: "2.8.335-dev.16", protocol: 1, movable: 2, workloads: [
+      namespace: "lab", version: "2.9.1-dev.6", protocol: 1, movable: 2, workloads: [
         { name: "frigate", namespace: "lab", kind: "container", image: "ghcr.io/blakeblackshear/frigate:stable",
           replicas: 1, running: true, containers: ["frigate"], hardware: ["igpu"],
           ports: [{ container: 5000, protocol: "TCP" }], movable: true, blockers: [],
@@ -1260,9 +1287,9 @@
         volume_mode: isVm ? "Block" : "Filesystem", backing_image: "" }], total_gb: isVm ? 32 : 10 };
       })(),
     "/api/move/start": { id: "d1", status: "running" },
-    "/api/host-console": { version: "2.8.335-dev.16", enabled: true, hosts: 2, installed: 2, current: 1, settled: false, harvester: false, nodes: [
+    "/api/host-console": { version: "2.9.1-dev.6", enabled: true, hosts: 2, installed: 2, current: 1, settled: false, harvester: false, nodes: [
       { name: "node-1", ready: true, enabled: true, version: "2.8.243", current: false, detail: "Installed 2.8.243. Update available." },
-      { name: "node-2", ready: true, enabled: true, current: true, version: "2.8.335-dev.16", detail: "Installed 2.8.335-dev.16, which matches this release" },
+      { name: "node-2", ready: true, enabled: true, current: true, version: "2.9.1-dev.6", detail: "Installed 2.9.1-dev.6, which matches this release" },
       { name: "node-3", ready: true, native: true, detail: "Native Harvester console" }] },
     "/api/compose/preview": () => ({ capacity_token: "demo-compose-review", capacity: {
       status: "fits", blocked: false, requires_confirmation: true, pods: 3,
@@ -1691,6 +1718,8 @@ ssh_pwauth: true
       left_default: [], back_to_default: [], kept_in_default: [] }),
     "/api/lh/group/delete": { ok: true, back_to_default: ["homeassistant-config"], idle_jobs: ["media-weekly-trim"] },
     "/api/lh/backup/delete": { ok: true },
+    // Take snapshot and Back up now, from the Snapshots dialog or a volume's sidebar.
+    "/api/lh/snapshot": { ok: true }, "/api/lh/backup": { ok: true },
     "/api/lh/restore/plan": restorePlan,
     "/api/lh/restore": (url, init) => {
       const body = JSON.parse(init?.body || "{}");
@@ -1878,6 +1907,32 @@ ssh_pwauth: true
       if(op.kind==="k3s-cluster")op.tracking_stopped=true;
       return {ok:true,detail:"Tracking resolved as unknown, and nothing was sent to the cluster",operation:op};
     },
+    "/api/operations/vm-recovery/removal-preview": (url, init) => {
+      const id=JSON.parse(init.body).id, op=(window.__demoOps || []).find(row=>row.id===id);
+      if (!op?.mutation_recovery || op.kind !== "vm-create") throw new Error("This job has nothing to remove. Only a failed VM create that kept what it made can be reviewed here.");
+      const {namespace, name} = op.resource, made = (kind, apiVersion, object) => ({resource:{apiVersion,kind,namespace,name:object},
+        current:{uid:`demo-${object}`,resourceVersion:"1"},last_write:"accepted",relationship:"Created by this attempt",remove:true,holds:false});
+      return {capacity_token:"demo-vm-removal",plan:{id,blocked:false,blockers:[],requires_confirmation:true,confirm:name,
+        resource:{namespace,name},action:"vm-create-removal",
+        resources:[{...made("VirtualMachine","kubevirt.io/v1",name),last_write:"uncertain"},made("PersistentVolumeClaim","v1",`${name}-disk`),
+          made("Secret","v1",`${name}-cloudinit`),
+          {resource:{apiVersion:"v1",kind:"PersistentVolumeClaim",namespace,name:`${name}-rootdisk`},current:null,last_write:"not dispatched",
+            relationship:"Goes with the VM",remove:false,holds:false,with_vm:true},
+          {resource:{apiVersion:"v1",kind:"ConfigMap",namespace,name:`${name}-vbios`},current:{uid:"demo-rom",resourceVersion:"1"},
+            last_write:"accepted",relationship:"Used by VM media",remove:false,holds:true}],
+        warnings:[`The VM ${name} was created by this attempt, and it is removed with the rest. The data on its volumes is lost.`,
+          "Only what this attempt created is removed: the object its create answered for, or a VM with this job's id. Anything else of that name stays.",
+          "Disks made from the VM's own templates are not in this job's record. KubeVirt removes the ones the VM owns (Goes with the VM) with it, and Harvester keeps its template disks. Check Volumes once the VM is gone."]}};
+    },
+    "/api/operations/vm-recovery/remove": (url, init) => {
+      const body=JSON.parse(init.body), op=(window.__demoOps || []).find(row=>row.id===body.id);
+      if (!op?.mutation_recovery || op.kind !== "vm-create" || body.capacity_token !== "demo-vm-removal" || body.confirm !== op.resource.name)
+        throw new Error("What this attempt created changed since the review, or the review expired. Nothing was removed. Review again.");
+      // The ConfigMap another VM uses stays, so the job keeps its hold on the name.
+      Object.assign(op,{status:"failed",finished_at:new Date().toISOString(),
+        message:`Admin removed part of what this attempt created. Kept: ConfigMap ${op.resource.name}-vbios. Check them, then review again.`});
+      return {ok:false,removed:3,detail:op.message,operation:op};
+    },
     "/api/operations/cancel-plan": (url, init) => {
       const id = JSON.parse(init?.body || "{}").id;
       const op = (window.__demoOps || []).find(item => item.id === id) || {};
@@ -1942,7 +1997,7 @@ ssh_pwauth: true
     "/api/volumes/reclass/start": { ok: true, operation: { id: "op4" } },
     "/api/self/health": () => {
       const now = Date.now() / 1000;
-      return { version: "2.8.335-dev.16", leader: true, identity: "homestead-6d9f-abcde",
+      return { version: "2.9.1-dev.6", leader: true, identity: "homestead-6d9f-abcde",
         api: { ok: true, ms: 38 },
         replicas: { desired: 1, pods: [{ name: "homestead-6d9f-abcde", node: "harvester-node1", ready: true, leader: true, this: true }] },
         loops: [{ name: "sampler", label: "Live charts", state: "ok", last_ok: now - 12, error: "", every: 30 },
@@ -2236,6 +2291,12 @@ ssh_pwauth: true
     // Each upgrade's check and the pairs running now are what
     // homestead_upgrade_check says for these versions. window.__demoUpgradeCheck
     // shows a newer k3s cluster whose next step leaves KubeVirt's support matrix.
+    "/api/updates/validated": () => ({ generated: "2026-11-18T00:00:00Z", source: "built-in", stale: false, age_days: 0, signed: false,
+      fetched: null, error: "", first_tier: ["ubuntu-26.04-amd64", "ubuntu-26.04-arm64"],
+      settings: { platform: "validated", host: "validated", ...(window.__demoValidated || {}) } }),
+    "/api/updates/validated/settings": (url, init) => ({ settings: (window.__demoValidated = JSON.parse(init.body)) }),
+    "/api/node/kernel/boot-validated": (url, init) => ({ ok: true, node: JSON.parse(init.body).node, kernel: "7.0.0-38-generic",
+      detail: `${JSON.parse(init.body).node} boots on 7.0.0-38-generic at its next restart. Restart it now to switch.` }),
     "/api/cluster/components": () => {
       const matrix = "https://github.com/kubevirt/sig-release/blob/f3d8a41eb14bc3f7ee8b29e8fcf5b940523af7a4/releases/k8s-support-matrix.md";
       const lh = "https://github.com/longhorn/longhorn/tree/v1.12.1/chart", checked = "2026-10-23";
@@ -2253,7 +2314,8 @@ ssh_pwauth: true
             { level: "info", title: "Kubernetes 1.36 meets Longhorn v1.12.1's minimum (1.25)", detail: "Longhorn publishes a minimum Kubernetes version only.", source: lh },
             { level: "warn", title: "Longhorn fences its manager in with NetworkPolicies", source: lh,
               detail: "Longhorn v1.12.1's chart turns networkPolicies.restrictInternalTraffic on by default: only Longhorn's own pods may reach longhorn-backend:9500. Homestead keeps its own narrow policy beside Longhorn's (#794), so Trim now and snapshot rollback keep working. Anything else that calls that port, such as a metrics scraper, is cut off unless the chart values set it to false or allow it." }] } },
-        { id: "kubevirt", name: "KubeVirt", installed: "v1.9.1", newest: "v1.9.1", next: "", behind: false, how: "helmchart", phase: "Deployed", note: "" }],
+        { id: "kubevirt", name: "KubeVirt", installed: "v1.9.1", newest: "v1.10.0", next: "", behind: true, how: "helmchart", phase: "Deployed", note: "",
+          held: [{ version: "v1.10.0", status: "untested", reason: "" }], versions_note: "1 newer version not yet validated" }],
         pairs: [{ id: "kubevirt-kubernetes", status: "supported", title: "KubeVirt 1.9 on Kubernetes 1.36", source: matrix, checked,
           detail: "KubeVirt 1.9 supports Kubernetes 1.34, 1.35 and 1.36 (its support matrix, as of 2026-10-23)." }] };
       if (demoPlatform === "harvester") return { distribution: "harvester", harvester: true, checked: now, pairs: [eol("1.4")], components: [
@@ -2270,8 +2332,12 @@ ssh_pwauth: true
             steps_left: true, note: suc, notes_url: "https://github.com/k3s-io/k3s/releases/tag/v1.31.12+k3s1", nodes: { "node-1": "v1.31.4+k3s1" },
             check: kubevirt ? { to: "v1.31.12+k3s1", verdict: "unchanged", checked, findings: [{ level: "already", title: "Kubernetes 1.31 is past its end of life", detail: eol("1.6").detail, source: matrix }] }
               : { to: "v1.31.12+k3s1", verdict: "unchecked", checked, findings: [] } },
-          ...(kubevirt ? [{ id: "kubevirt", name: "KubeVirt", installed: "v1.6.0", newest: "v1.6.0", next: "", behind: false,
-            how: "helmchart", phase: "Deployed", note: "" }] : [])] };
+          { id: "longhorn", name: "Longhorn", installed: "v1.12.1", newest: "v1.13.0", next: "v1.12.2", behind: true, how: "helmchart", note: "",
+            notes_url: "https://github.com/longhorn/longhorn/releases/tag/v1.12.2", steps_left: true,
+            held: [{ version: "v1.13.0", status: "untested", reason: "" }], versions_note: "1 newer version not yet validated" },
+          ...(kubevirt ? [{ id: "kubevirt", name: "KubeVirt", installed: "v1.6.0", newest: "v1.6.1", next: "", behind: true,
+            how: "helmchart", phase: "Deployed", note: "",
+            held: [{ version: "v1.6.1", status: "bad", reason: "VMs with a TPM do not start" }], versions_note: "1 newer version not yet validated" }] : [])] };
     },
     "/api/longhorn/v2/upgrade": url => {
       const state=window.__demoV2UpgradeState || 'ready', running=['running','failed'].includes(state), blocked=state==='blocked';
@@ -2507,6 +2573,7 @@ ssh_pwauth: true
           disks: [{ id: "d1", size_gb: 396.5, allocated_gb: 160.2, limit_gb: 396.5, used_gb: 14.8, room_gb: 236.3, pct: 40.4, blocked: "" }] },
         { name: "harvester-node3", size_gb: 116.8, allocated_gb: 80, limit_gb: 116.8, used_gb: 21.1, pct: 68.5, room_gb: 36.8, physical_room_gb: 66.5, level: "ok", blocked: "",
           disks: [{ id: "d1", size_gb: 116.8, allocated_gb: 80, limit_gb: 116.8, used_gb: 21.1, room_gb: 36.8, pct: 68.5, blocked: "" }] }],
+      orphan_auto_removal: { setting: "orphan-resource-auto-deletion", said: "Longhorn does not remove records of leftover processes or leftover volume data by itself." },
       v2: { enabled: false, harvester_setting: false, ready_nodes: 0, total_nodes: 3,
         nodes: ["harvester-node1", "harvester-node2", "harvester-node3"].map(name => ({ name, ready: false, block_disks: 0, hugepages_mb: 0,
           missing: ["a V2 (block) disk", "2 GiB of hugepages (has 0 MiB)"] })) } },
@@ -2873,9 +2940,9 @@ ssh_pwauth: true
           .concat(ask.includes("reused") ? [kept("pvc-demo-frigate-before", "lab", "frigate-config", 10, ["node-1", "node-2"],
             { class: "longhorn-r2", claim_reused: true })] : []) },
         iscsi: { state: "ok", hosts: ask.includes("iscsi") ? [{ node: "node-2", sessions: [
-          { sid: 67, target: "iqn.2019-10.io.longhorn:pvc-demo-notes", volume: "pvc-demo-notes", namespace: "lab", claim: "notes-data",
+          { sid: 67, target: "iqn.2019-10.io.longhorn:pvc-demo-notes", volume: "pvc-demo-notes", pv: "pvc-demo-notes", namespace: "lab", claim: "notes-data",
             state: "FAILED", address: "192.0.2.40", port: 3260, disks: ["sdj"] },
-          { sid: 71, target: "iqn.2019-10.io.longhorn:pvc-demo-spool", volume: "pvc-demo-spool", namespace: "lab", claim: "spool-data",
+          { sid: 71, target: "iqn.2019-10.io.longhorn:pvc-demo-spool", volume: "pvc-demo-spool", pv: "pvc-demo-spool", namespace: "lab", claim: "spool-data",
             state: "LOGGED_IN", address: "192.0.2.40", port: 3260, disks: ["sds"] }] }] : [] },
       };
     },
@@ -2938,7 +3005,7 @@ ssh_pwauth: true
         apps[key] = [
           { state: "up", since: now - 86400 * 4, target, last: { ok: true, ms: 38, code: 200, error: "" }, strip: day(), uptime_24h: 100, uptime_30d: 99.98 },
           { state: "slow", since: now - 900, target, last: { ok: true, ms: 2840, code: 200, error: "" }, strip: [...day([9]).slice(0, 23), "slow"], uptime_24h: 99.4, uptime_30d: 99.71 },
-          { state: "down", since: now - 960, target, last: { ok: false, ms: null, code: 502, error: "HTTP 502" }, strip: [...day([14]).slice(0, 23), "down"], uptime_24h: 96.5, uptime_30d: 99.2 },
+          { state: "down", since: (window.__demoDownSince ??= now - 960), target, last: { ok: false, ms: null, code: 502, error: "HTTP 502" }, strip: [...day([14]).slice(0, 23), "down"], uptime_24h: 96.5, uptime_30d: 99.2 },
         ][i] || { state: "off", why: "checks are off for this app", target: "", last: {}, strip: [], uptime_24h: null, uptime_30d: null };
       });
       const month = (bad = [], dips = []) => Array.from({ length: 30 }, (_, i) => i < 4 ? null : bad.includes(i) ? "down" : dips.includes(i) ? "dip" : "up");
@@ -3036,20 +3103,29 @@ ssh_pwauth: true
     // If this host goes down (impact.js): one of each outcome, and a StatefulSet that waits (#440).
     "/api/nodes/impact": url => {
       const node = url.searchParams.get("node") || "harvester-node2";
-      return { node, others_ready: ["harvester-node1", "harvester-node3"].filter(n => n !== node),
+      const others = ["harvester-node1", "harvester-node2", "harvester-node3"].filter(n => n !== node);
+      // Only frigate's host has the Coral USB, so only its restart stops an app.
+      if (node === "harvester-node1") return { node, others_ready: others, unread: [], counts: { stops: 0, waits: 0, unknown: 0, moves: 3, at_risk: 0, fewer_copies: 0, addresses: 1 },
+        apps: ["home-assistant", "mosquitto", "homestead-smb"].map(name => ({ kind: "app", ns: "lab", name, outcome: "moves", to: others, why: "about 15 seconds after the host is marked not ready", notes: [] })),
+        at_risk: [], fewer_copies: [], addresses: [{ ip: "192.0.2.210", kind: "management", services: [] }] };
+      const answer = { node, others_ready: ["harvester-node1", "harvester-node3"].filter(n => n !== node),
         unread: [],
         counts: { stops: 1, waits: 2, unknown: 0, moves: 2, at_risk: 1, fewer_copies: 1, addresses: 1 },
         apps: [
-          { kind: "app", ns: "lab", name: "frigate", outcome: "stops", why: "no other host can run it: lacks the Google Coral USB", notes: [] },
+          // Its logo, as homestead_impact.py carries each app's from the apps list (#1211).
+          { kind: "app", ns: "lab", name: "frigate", icon: DEMO_ICON_OK, outcome: "stops", why: "no other host can run it: lacks the Google Coral USB", notes: [] },
           { kind: "app", ns: "lab", name: "paperless", outcome: "waits", why: "set to wait for its host to come back", notes: [] },
           { kind: "set", ns: "data", name: "postgres", icon: "", here: 1, copies: 1, keeps_answering: false, outcome: "waits", setting: "node_down",
             why: "waits until its pod is deleted: Kubernetes doesn't start a StatefulSet's pod elsewhere while the old one might still run. To have Longhorn do this, turn on Settings → Hardware and storage → Allow apps with storage to move off a failed host.", notes: [] },
-          { kind: "app", ns: "lab", name: "home-assistant", outcome: "moves", to: ["harvester-node1", "harvester-node3"], why: "about 15 seconds after the host stops answering", notes: [] },
+          { kind: "app", ns: "lab", name: "home-assistant", outcome: "moves", to: ["harvester-node1", "harvester-node3"], why: "about 15 seconds after the host is marked not ready", notes: [] },
           { kind: "vm", ns: "lab", name: "k3s-demo-server-1", os_logo: "ubuntu", outcome: "moves", to: ["harvester-node1"], migratable: true,
             why: "restarts on another host once this one is declared down; on a drain it moves live, without stopping", notes: [] }],
         at_risk: [{ name: "scratch-test", namespace: "lab", volume: "pvc-demo-scratch", left: 0, wanted: 1 }],
         fewer_copies: [{ name: "frigate-config", namespace: "lab", volume: "pvc-demo-frigate", left: 1, wanted: 2 }],
         addresses: [{ ip: "192.0.2.214", kind: "vip", services: ["lab/frigate"] }] };
+      // harvester-node3 does not run frigate, so its restart stops nothing; its StatefulSet still waits.
+      if (node === "harvester-node3") return { ...answer, apps: answer.apps.filter(a => a.name !== "frigate"), counts: { ...answer.counts, stops: 0 } };
+      return answer;
     },
     // Search logs (logsearch.js): lines from three apps, one of which wrote
     // more than is read at once, and a pod that could not be read.
@@ -3074,6 +3150,15 @@ ssh_pwauth: true
     "/api/container/command/preview": (url, init) => ({ settings: JSON.parse(init.body), review_token: "demo-command",
       summary: { limit: "Requires timeout in the image. Sends TERM, then KILL after 2 seconds; detached children may survive." } }),
     "/api/container/command": { exit_code: 0, stdout: "Linux example-server 6.12.0 x86_64\n", stderr: "", truncated: false, timed_out: false },
+    // A pod's last lines, as text with Kubernetes' timestamps, as the server sends them.
+    "/api/logs": url => {
+      const pod = url.searchParams.get("pod") || "", at = ago => new Date(Date.now() - ago * 1000).toISOString();
+      const lines = /paperless/.test(pod)
+        ? [[620, "[INFO] Starting gunicorn 21.2.0"], [600, "[INFO] Listening at: http://0.0.0.0:8000"], [240, "gunicorn: worker timeout (pid 41)"],
+          [175, "gunicorn: worker timeout (pid 44)"], [148, "redis: connection refused"]]
+        : [[300, "Server started"], [120, "GET /health 200 3ms"], [60, "GET /health 200 2ms"], [5, "GET /health 200 2ms"]];
+      return new Response(lines.map(([ago, line]) => `${at(ago)} ${line}`).join("\n") + "\n", { headers: { "Content-Type": "text/plain" } });
+    },
     "/api/logs/search": url => {
       const q = url.searchParams.get("q") || "", only = url.searchParams.get("apps") || "", t = Date.now();
       const at = s => new Date(t - s * 1000).toISOString();
@@ -3353,7 +3438,14 @@ ssh_pwauth: true
       if (back) return new Response(JSON.stringify({ error: `a cycle: ${body.name} → ${back.app} → ${body.name}` }),
         { status: 400, headers: { "Content-Type": "application/json" } });
       const rename = body.workload_name && body.workload_name !== body.name;
-      return { capacity_token: "demo-review", managed: demoGitops(body), yaml: (body.containers || []).length ? demoEditYaml(body) : "", capacity: {
+      // The values stored in the app's Secret that the save deletes: those the form showed and no longer sends, and
+      // a removed container's (window.__demoStoredValues: {container: [names]}). __demoSecretUnread: not readable.
+      const stored = (container, name) => ({ key: `${container}.${name}`, container, name, value_kept: false });
+      const secretRemoved = rename ? [] : window.__demoSecretUnread ? null : [
+        ...(body.containers || []).flatMap(c => (c.secret_env || []).filter(n => !(n in (c.env || {}))).map(n => stored(c.name, n))),
+        ...(body.remove_containers || []).flatMap(c => (window.__demoStoredValues?.[c] || []).map(n => stored(c, n)))];
+      return { capacity_token: "demo-review", managed: demoGitops(body), yaml: (body.containers || []).length ? demoEditYaml(body) : "", secret_removed: secretRemoved,
+        ...(secretRemoved?.length ? { secret_removed_token: "demo-removal" } : {}), capacity: {
       blocked: false, requires_confirmation: true, additional: 1,
       candidates: [
         { name: "harvester-node2", eligible: true, reasons: [], used_gb: 8.4, capacity_gb: 15.6, projected_gb: 10.9, projected_percent: 70,
@@ -3450,9 +3542,9 @@ ssh_pwauth: true
             env: {added: ["FRIGATE_AUTH"], removed: ["FRIGATE_LEGACY_UI"], changed: ["LIBVA_DRIVER_NAME", "TZ"], set_by_app: ["TZ"]},
             user: {was: "root", now: "1000"}, build_env_changed: 3, none: false}}],
         // Homestead's own: same settings, only build details moved.
-        homestead: [{container: "homestead", from_tag: "2.8.331", to_tag: "2.8.335-dev.16", from_version: "2.8.331", to_version: "2.8.335-dev.16",
+        homestead: [{container: "homestead", from_tag: "2.8.331", to_tag: "2.9.1-dev.6", from_version: "2.8.331", to_version: "2.9.1-dev.6",
           source: "https://github.com/example/homestead",
-          links: {release: "https://github.com/example/homestead/releases?q=2.8.335-dev.16&expanded=true"},
+          links: {release: "https://github.com/example/homestead/releases?q=2.9.1-dev.6&expanded=true"},
           changes: {...none, build_env_changed: 1}}],
       }[name];
       // Others: an image that carries no labels.
@@ -3483,7 +3575,7 @@ ssh_pwauth: true
         images: [{ container: "home-assistant", deployed: "ghcr.io/home-assistant/home-assistant:2026.8", candidate: "ghcr.io/home-assistant/home-assistant:2026.9", candidate_tag: "2026.9", remote_digest: "sha256:def", available: true }] },
       // Homestead's own release, offered on the top bar and under Settings › Updates.
       { ns: "lab", name: "homestead", homestead: "self", available: true, can_rollback: true,
-        images: [{ container: "homestead", deployed: `ghcr.io/homestead-lab/homestead:${typeof HOMESTEAD_VERSION === "string" ? HOMESTEAD_VERSION : "2.8.335-dev.16"}`, candidate: "ghcr.io/homestead-lab/homestead:2.9.0", candidate_tag: "2.9.0", remote_digest: "sha256:ghi", available: true }] },
+        images: [{ container: "homestead", deployed: `ghcr.io/homestead-lab/homestead:${typeof HOMESTEAD_VERSION === "string" ? HOMESTEAD_VERSION : "2.9.1-dev.6"}`, candidate: "ghcr.io/homestead-lab/homestead:2.10.0", candidate_tag: "2.10.0", remote_digest: "sha256:ghi", available: true }] },
       // Deployed by Flux from git: its update is a notice, made in git (#296).
       { ns: "monitoring", name: "loki", available: true, can_rollback: false,
         managed: { by: "Flux", source: "Kustomization flux-system/monitoring", detected: true },
@@ -3714,12 +3806,13 @@ ssh_pwauth: true
   Object.assign(responses, {
     "/api/config/parts": demoConfigParts.map(([id, label, detail, dflt, caution]) => ({ id, label, detail, caution: caution || "",
       default: id !== "users", present: id !== "vmstore" })),
-    "/api/config/backup": { format: "homestead-config-backup", version: 1, homestead: "2.8.335-dev.16", site: "Main site",
+    "/api/config/backup": { format: "homestead-config-backup", version: 1, homestead: "2.9.1-dev.6", site: "Main site",
       created: new Date().toISOString(), parts: [] },
     "/api/config/inspect": { homestead: "2.8.209", site: "Main site", created: "2026-09-26T21:40:00Z",
       parts: demoConfigParts.map(([id, label, detail, , caution], i) => ({ id, label, detail, caution: caution || "", default: id !== "users",
         state: id === "vmstore" ? "empty" : ["ipam", "vips", "portal"].includes(id) ? "differs" : "same", restorable: id !== "vmstore" })) },
-    "/api/config/restore": { ok: true, restored: ["ipam", "vips", "portal"], skipped: [], detail: "restored IP addresses, virtual IPs, Portal" },
+    "/api/config/restore": { ok: true, restored: ["ipam", "vips", "portal"], skipped: [], detail: "restored IP addresses, virtual IPs, Portal",
+      parts: [["ipam", "IP addresses"], ["vips", "Virtual IPs"], ["portal", "Portal"]].map(([id, label]) => ({ id, label, state: "restored", detail: "" })) },
   });
   const ago = minutes => Math.floor(Date.now() / 1000) - minutes * 60;
   const demoKeys = { scopes: { read: "Read status: the cluster, nodes, containers, VMs, alerts and jobs",
@@ -3751,7 +3844,14 @@ ssh_pwauth: true
       created: ago(2), expires: ago(-28), ended: null, decided_by: null, detail: "", role: "admin", escalated: true, key: "Claude Code", owner: "demo", addr: "192.0.2.31",
       action: "Deploy grafana/grafana:11 into lab with a LoadBalancer on 192.0.2.60", summary: { action: "Deploy grafana/grafana:11 into lab with a LoadBalancer on 192.0.2.60", image: "docker.io/grafana/grafana:11",
         namespace: "lab", ports: [3000], load_balancer_ip: "192.0.2.60", why_admin: "It publishes a new address on the network" },
-      args: { image: "grafana/grafana:11", namespace: "lab", ports: [3000] }, result: null }],
+      args: { image: "grafana/grafana:11", namespace: "lab", ports: [3000] }, result: null },
+    // An edit that deletes a stored value waits for a person: the request lists it, names only.
+    { id: "c83f1a6e2b9d0475", tool: "edit_container", title: "Edit a container", status: "pending", reason: "it deletes 1 value stored for lab/paperless that cannot be restored",
+      created: ago(1), expires: ago(-29), ended: null, decided_by: null, detail: "", role: "operator", escalated: true, key: "Claude Code", owner: "demo", addr: "192.0.2.31",
+      action: "Edit a container: it deletes 1 value stored for lab/paperless that cannot be restored", summary: { action: "Edit a container: it deletes 1 value stored for lab/paperless that cannot be restored",
+        app: "lab/paperless", deletes_stored_values: ["OLD_API_TOKEN (paperless)"],
+        effect: "Approving deletes these values stored in the app's Secret. Homestead cannot restore them. If the list is different when it is approved, nothing is saved." },
+      args: { settings: { ns: "lab", name: "paperless" } }, result: null }],
     finished: [
     { id: "c4d81f7e0a3b2956", tool: "delete_snapshot", title: "Delete a snapshot", status: "done", reason: "Free space on frigate-config", created: ago(95), expires: ago(65), ended: ago(92),
       decided_by: "demo", detail: "Deleted the snapshot snap-0412 of frigate-config", role: "operator", escalated: false, key: "Claude Code", owner: "demo", addr: "192.0.2.31",
@@ -3766,7 +3866,12 @@ ssh_pwauth: true
       decided_by: null, detail: "Nobody approved it in time. The agent can ask again.", role: "operator", escalated: false, key: "Ops agent", owner: "demo", addr: "198.51.100.7",
       action: "Delete the container lab/scratch", summary: { action: "Delete the container lab/scratch", replicas: 0 }, args: { namespace: "lab", name: "scratch" }, result: null }] };
   responses["/api/agents/requests"] = () => ({ pending: demoAgent.pending.length,
-    requests: [...demoAgent.pending, ...demoAgent.finished].map(r => ({ ...r, can_decide: r.role !== "admin" || ROLE === "admin" })) });
+    requests: [...demoAgent.pending, ...demoAgent.finished].map(r => {
+      // As the server does: only a person who can decide a request is given its settings.
+      if (can(r.role)) return { ...r, can_decide: true };
+      const { summary, args, result, ...rest } = r;
+      return { ...rest, can_decide: false, details_hidden: true, app: args?.namespace && args?.name ? `${args.namespace}/${args.name}` : "" };
+    }) });
   const demoAgentDecide = approve => (url, init) => {
     const id = JSON.parse(init?.body || "{}").id, at = demoAgent.pending.findIndex(r => r.id === id);
     if (at < 0) return { error: "it is not waiting" };
@@ -3933,7 +4038,7 @@ ssh_pwauth: true
       ? { ...row, status: "succeeded", progress: 100, message: "Image cached" } : row);
     const moves = responses["/api/move/moves"];
     responses["/api/move/moves"] = (...args) => moves(...args).filter(row => row.status !== "failed");
-    for (const site of demoSites.filter(row => !row.reachable)) Object.assign(site, { reachable: true, version: "2.8.335-dev.16", error: "", checking: false, answered: true });
+    for (const site of demoSites.filter(row => !row.reachable)) Object.assign(site, { reachable: true, version: "2.9.1-dev.6", error: "", checking: false, answered: true });
     const mqtt = responses["/api/mqtt/preview"].states[0].payload;
     Object.assign(mqtt, { health: "healthy", vol_total: storage.volumes, vol_degraded: 0, vol_faulted: 0 });
   } else {
@@ -4078,7 +4183,7 @@ ssh_pwauth: true
     if (cluster && key === "/api/image-updates") {
       const branchReport = { checked_at: new Date().toISOString(), updates: 0, errors: 0, workloads: [
         { ns: "lab", name: "homestead", available: true, can_rollback: true, images: [{ container: "homestead",
-          deployed: "ghcr.io/homestead-lab/homestead:2.8.200", candidate: "ghcr.io/homestead-lab/homestead:2.9.0", candidate_tag: "2.9.0", available: true }] },
+          deployed: "ghcr.io/homestead-lab/homestead:2.8.200", candidate: "ghcr.io/homestead-lab/homestead:2.10.0", candidate_tag: "2.10.0", available: true }] },
         { ns: "lab", name: "jellyfin", available: false, can_rollback: false, images: [] }] };
       return new Response(JSON.stringify(branchReport), { status: 200, headers: { "Content-Type": "application/json" } });
     }
@@ -4089,7 +4194,10 @@ ssh_pwauth: true
       const report = responses["/api/image-updates"];
       report.channel = channel;
       const image = report.workloads.find(w => w.homestead === "self").images[0];
-      image.candidate_tag = channel === "dev" ? "2.9.0-dev.1" : "2.9.0";
+      // Samples ahead of any release cut so far: a version bump rewrites the
+      // running version everywhere in this file, and a sample equal to it was
+      // offered as an update to itself.
+      image.candidate_tag = channel === "dev" ? "2.10.0-dev.1" : "2.10.0";
       image.candidate = "ghcr.io/homestead-lab/homestead:" + image.candidate_tag;
       return new Response(JSON.stringify(responses["/api/settings"]), { status: 200, headers: { "Content-Type": "application/json" } });
     }

@@ -266,6 +266,12 @@ rules:
   - apiGroups: ["certificates.k8s.io"]
     resources: [certificatesigningrequests]
     verbs: [get, list, watch]
+  # Whether the node probe's own account (below) is there, so that Homestead
+  # gives the probe that account only once it exists.
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    resourceNames: [homestead-nodeprobe]
+    verbs: [get]
   # Homestead keeps these permissions in step with its release, the way it
   # keeps the node probe's scripts: an in-app upgrade brings what its new
   # features need, and nobody re-applies this file for them. escalate is what
@@ -353,6 +359,46 @@ subjects:
     name: homestead
     namespace: lab
 ---
+# The node probe's own account (homestead_probe.py). Its watchdog stops and
+# starts Homestead when Homestead's data volume is stuck attached after a
+# restart (probe/homestead_watchdog.py): it reads and scales Homestead's
+# Deployment, and reads and removes pods in this namespace. Kubernetes cannot
+# limit removing pods to Homestead's own, so the watchdog checks each pod's
+# owner. Homestead itself never creates or changes these.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: homestead-nodeprobe
+  namespace: lab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: homestead-nodeprobe
+  namespace: lab
+rules:
+  - apiGroups: ["apps"]
+    resources: [deployments]
+    resourceNames: [homestead]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: homestead-nodeprobe
+  namespace: lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: homestead-nodeprobe
+subjects:
+  - kind: ServiceAccount
+    name: homestead-nodeprobe
+    namespace: lab
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -375,7 +421,7 @@ metadata:
   labels:
     app: homestead
   annotations:
-    homestead.io/update-sources: '{"homestead":"ghcr.io/homestead-lab/homestead:2.8.335-dev.16"}'
+    homestead.io/update-sources: '{"homestead":"ghcr.io/homestead-lab/homestead:2.9.1-dev.6"}'
 spec:
   replicas: 1
   strategy:
@@ -410,7 +456,7 @@ spec:
           tolerationSeconds: 15
       initContainers:
         - name: data-permissions
-          image: ghcr.io/homestead-lab/homestead:2.8.335-dev.16
+          image: ghcr.io/homestead-lab/homestead:2.9.1-dev.6
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c", "chown 10001:10001 /data && chmod 0770 /data"]
           securityContext:
@@ -427,7 +473,7 @@ spec:
               mountPath: /data
       containers:
         - name: homestead
-          image: ghcr.io/homestead-lab/homestead:2.8.335-dev.16
+          image: ghcr.io/homestead-lab/homestead:2.9.1-dev.6
           imagePullPolicy: IfNotPresent
           env:
             - name: PORT

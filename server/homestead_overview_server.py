@@ -24,6 +24,7 @@ import homestead_cache as CACHE
 import homestead_changes as CHANGES
 import homestead_cluster as CLUSTER
 import homestead_diagnostics as DIAGNOSTICS
+import homestead_env_secrets as ENVSEC
 import homestead_disks as DISKS
 import homestead_expiry as EXPIRY
 import homestead_forecast as FORECAST
@@ -49,12 +50,14 @@ import homestead_vip_registry as REG
 import homestead_node_probes as PROBES
 import homestead_nodes as NODES
 import homestead_operations as OPS
+import homestead_os_rollout as OS_ROLLOUT
 import homestead_outage as OUTAGE
 import homestead_outage_carry as OUTAGE_CARRY
 import homestead_outage_sweep as OUTAGE_SWEEP
 import homestead_page_snapshot as PAGES
 import homestead_place as PLACE
 import homestead_self_data_placement as SELF_PLACEMENT
+import homestead_self_data_grow as SELF_DATA_GROW
 import homestead_portal as PORTAL
 import homestead_ports as PORTS
 import homestead_probe as PROBE
@@ -177,6 +180,8 @@ def change_undo_plan(body):
     entry = CHANGES.kept_before(ns, name, str(body.get("id") or ""))
     current = kget(f"/apis/apps/v1/namespaces/{ns}/deployments/{name}")
     proposed, rows = CHANGES.undo_plan(current, entry)
+    # A value a later save deleted from the app's Secret cannot come back with them (#1395).
+    ENVSEC.refuse_missing(ns, current, proposed, kget)
     missing = sorted({(v.get("persistentVolumeClaim") or {}).get("claimName")
                       for v in proposed["spec"]["template"]["spec"].get("volumes") or []
                       if (v.get("persistentVolumeClaim") or {}).get("claimName")}
@@ -337,11 +342,13 @@ def _alert_sources():
     take("capacity", lambda: LHCAP.alert_facts(MODULE_ROUTES.page("lhcap", LHCAP.status, 15)))
     take("detached-copies", lambda: LHREBUILD.alert_facts(cached("lhrebuild", 30, LHREBUILD.status)))
     take("held-volumes", lambda: LHCAP.held_alert_facts(LHCAP.held_status()))
+    take("self-data-grow", SELF_DATA_GROW.alert_facts)
     take("self-data-placement", lambda: SELF_PLACEMENT.alert_facts(cached("self-data-placement", 60, SELF_PLACEMENT.status)))
     take("salvage-blocked", lambda: LHCAP.salvage_alert_facts(cached("salvage-blocked", 60, LHCAP.salvage_status)))
     take("watchdog", _watchdog_facts)
     take("disks", lambda: DISKS.alert_facts(cached("disks", keep, DISKS.inventory)))
     take("hostos", HOST_OS.alert_facts)
+    take("os-updates", OS_ROLLOUT.alert_facts)
     take("ports", lambda: PORTS.alert_facts(cached("ports", keep, NODES.ports_report)))
     take("uptime", lambda: UPTIME.alert_facts(UPTIME.report()))
     take("schedules", lambda: SCHEDULES.alert_facts())
@@ -807,21 +814,25 @@ def guard_self(ns, name, stopping=False, confirmed=False, renaming=False, deleti
         raise ValueError(self_stop_warning())
 
 
-# What the snapshot hands get_overview when its volumes part failed, so the
-# overview neither reads Longhorn again nor takes the failure for no volumes.
-VOLUMES_UNREAD = object()
-_volumes_failed = {"reason": ""}    # why the last read of Longhorn's volumes here failed, plain (no address)
+class VolumesUnread:
+    """What get_overview is handed when its read of Longhorn's volumes failed,
+    so the overview neither reads Longhorn again nor takes the failure for no
+    volumes. It carries why, plain (no address), for the alert to say (#1082):
+    the reason travels with its own read, so a read on another thread (a
+    request's, or one cut by the request's deadline) can neither clear it nor
+    put its own error in its place."""
+
+    def __init__(self):
+        self.reason = ""
 
 
-def _volumes(**pods):
-    """STORAGE.get_volumes, keeping why it failed for the overview to say (#1082)."""
+def _volumes(unread, **pods):
+    """STORAGE.get_volumes, noting why it failed in unread."""
     try:
-        vols = STORAGE.get_volumes(**pods)
+        return STORAGE.get_volumes(**pods)
     except Exception as error:
-        _volumes_failed["reason"] = ALERTS.read_failure(error)
+        unread.reason = ALERTS.read_failure(error)
         raise
-    _volumes_failed["reason"] = ""
-    return vols
 
 
 def _jobs_read():
@@ -863,13 +874,15 @@ def get_overview(nodes=None, wl=None, vols=None, pods=None):
     nodes = NODES.get_nodes() if nodes is None else nodes
     wl = WORKLOADS.get_workloads() if wl is None else wl
     if vols is None:
+        unread = VolumesUnread()
         try:
-            vols = _volumes()
+            vols = _volumes(unread)
         except Exception:
-            vols = VOLUMES_UNREAD
+            vols = unread
     # Longhorn that did not answer is not a cluster with no volume issues: the
     # overview says so, and the alerts keep the volume ones open (#1002).
-    volumes_unread = vols is VOLUMES_UNREAD
+    volumes_unread = isinstance(vols, VolumesUnread)
+    unread_reason = vols.reason if volumes_unread else ""
     vols = [] if volumes_unread else vols
     pods = (kget("/api/v1/pods") if pods is None else pods).get("items", [])
     sysp = [p for p in pods if p["metadata"]["namespace"] in SYS_NS]
@@ -917,7 +930,7 @@ def get_overview(nodes=None, wl=None, vols=None, pods=None):
         "volumes": len(vols), "vol_degraded": len(deg), "vol_faulted": len(flt),
         "vol_one_host": sum(1 for issue in health["health_issues"] if issue.get("one_host")),
         "volumes_unread": volumes_unread,
-        "volumes_unread_reason": _volumes_failed["reason"] if volumes_unread else "",
+        "volumes_unread_reason": unread_reason,
         "protection_unread": protection_unread,
         "cpu_pct": round(tuse / tcap * 100, 1),
         "mem_pct": round(muse / mcap * 100, 1),
@@ -952,14 +965,16 @@ def _pods_seen():
 def page_builders():
     """The snapshot's parts, in the order a cycle builds them; Longhorn's
     volumes are read once, for the Volumes page, the hosts' duties, storage
-    and the overview."""
+    and the overview. A failed read hands the overview this cycle's own
+    failure, with why."""
+    unread = VolumesUnread()
     return [
-        ("vol", lambda got: _volumes(pods=got.get("pods"))),
+        ("vol", lambda got: _volumes(unread, pods=got.get("pods"))),
         ("nodes", lambda got: NODES.get_nodes(pods=got["pods"], vols=got.get("vol"))),
         ("wl", lambda got: WORKLOADS.get_workloads(pods=got["pods"])),
         ("stor", lambda got: STORAGE.get_storage(vols=got["vol"])),
         ("lhcap", lambda got: LHCAP.status()),
-        ("ov", lambda got: get_overview(nodes=got["nodes"], wl=got["wl"], vols=got.get("vol", VOLUMES_UNREAD),
+        ("ov", lambda got: get_overview(nodes=got["nodes"], wl=got["wl"], vols=got.get("vol", unread),
                                         pods=got["pods"])),
     ]
 

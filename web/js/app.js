@@ -19,6 +19,9 @@ const VIEWS = {
   storage:   ["storage",   viewStorage,   true],
   images:    ["storage",   viewImages,    false],
   protect:   ["storage",   viewProtect,   true],
+  "protect-schedules": ["storage", viewProtect, true],
+  "protect-tests": ["storage", viewProtect, true],
+  "protect-settings": ["storage", viewProtect, true],
   schedules: ["system",    viewSchedules, true],
   "schedule-week": ["system", () => viewScheduleWeek(), true],
   monitoring: ["workloads", () => viewMonitoring(), true],
@@ -41,7 +44,12 @@ function routeParamsForView(v, extra = {}) {
 
 function renderBreadcrumb(v, detail = "") {
   const host = $("#crumb");
-  host.innerHTML = (window.fleetCrumb ? fleetCrumb() : "") + HomesteadRouter.breadcrumbs(v, detail).map((item, index) => {
+  // The cluster switch is shown under the brand, where it stays visible now
+  // that a computer shows no breadcrumb (design.md "One bar").
+  const slot = $("#fleetSlot");
+  const fleet = window.fleetCrumb ? fleetCrumb() : "";
+  if (slot) slot.innerHTML = fleet.replace(/<span class="crumbsep"[^>]*>\/<\/span>\s*$/, "");
+  host.innerHTML = fleet + HomesteadRouter.breadcrumbs(v, detail).map((item, index) => {
     const sep = index ? '<span class="crumbsep" aria-hidden="true">/</span>' : "";
     if (item.current) return sep + `<span aria-current="page">${esc(item.label)}</span>`;
     // A section, or a detail with no page behind it, is text rather than a link.
@@ -184,6 +192,8 @@ function go(v, options = {}) {
   window.HomesteadRecorder?.note("navigation", { action: v });
   if (window.setupNavigation) setupNavigation(v);
   if (!$("#modal").classList.contains("hidden")) closeModal(false);
+  // The details sidebar belongs to the page it was opened on.
+  if (window.closeDetails) closeDetails();
   // Anything still loading belongs to the page being left behind - and a
   // quiet refresh waiting on it never finishes (its reads are abandoned), so
   // it no longer counts as running. Its reads are cancelled, so they stop
@@ -225,7 +235,9 @@ function go(v, options = {}) {
     }
   }
   const [, fn] = VIEWS[v], t = HomesteadRouter.ROUTES[v].label;
-  $("#title").textContent = t;
+  // A page with tabs is titled by its family (Data Protection, Containers); the
+  // highlighted tab says which part is open, and the browser's tab names it.
+  $("#title").textContent = HomesteadRouter.tabsFor(v).length ? HomesteadRouter.ROUTES[HomesteadRouter.navView(v)].label : t;
   renderBreadcrumb(v);
   pageTitle(t);
   if (options.history !== false) {

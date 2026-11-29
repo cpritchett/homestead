@@ -45,29 +45,166 @@ function showTooltip(owner) {
   bubble.style.left = Math.round(left) + "px";
   bubble.style.top = Math.round(Math.max(margin, top)) + "px";
 }
+/* ---------------- hover cards ---------------- */
+// design.md "Hover cards": an element marked data-card="kind|key" shows a card
+// that HOVER_CARDS[kind](key, element) builds, when the pointer rests on it,
+// when it takes keyboard focus, or when it is tapped on a phone. The card is
+// built only then, never for every row, and stays while the pointer is over it
+// so its link can be clicked. With no builder, or nothing built, the element's
+// plain tooltip (data-tip) is shown instead.
+const HOVER_CARDS = {};
+const CARD_DELAY = 350;
+const CARD_LINGER = 220;
+let cardOwner = null;
+let cardTimer = 0;
+let cardHideTimer = 0;
+function cardTarget(node) {
+  const owner = node instanceof Element ? node.closest("[data-card]") : null;
+  return owner && HOVER_CARDS[String(owner.dataset.card).split("|")[0]] ? owner : null;
+}
+function cardFor(owner) {
+  const [kind, ...key] = String(owner?.dataset.card || "").split("|");
+  try { return HOVER_CARDS[kind] ? HOVER_CARDS[kind](key.join("|"), owner) || "" : ""; } catch (e) { return ""; }
+}
+function hideCard(owner) {
+  if (owner && owner !== cardOwner) return;
+  clearTimeout(cardTimer); clearTimeout(cardHideTimer);
+  const el = $("#uiCard");
+  if (el) el.hidden = true;
+  if (cardOwner) cardOwner.removeAttribute("aria-describedby");
+  cardOwner = null;
+}
+function lingerCard() { clearTimeout(cardHideTimer); cardHideTimer = setTimeout(() => hideCard(), CARD_LINGER); }
+function showCard(owner) {
+  clearTimeout(cardTimer); clearTimeout(cardHideTimer);
+  const html = cardFor(owner);
+  if (!html) { showTooltip(owner); return false; }
+  hideTooltip();
+  let el = $("#uiCard");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "uiCard";
+    el.className = "uicard";
+    el.setAttribute("role", "dialog");
+    el.addEventListener("pointerenter", () => clearTimeout(cardHideTimer));
+    el.addEventListener("pointerleave", lingerCard);
+    document.body.appendChild(el);
+  }
+  cardOwner = owner;
+  // A link in the card is about its element's cluster, as a click in its row is (fleet.js).
+  const cluster = owner.closest("[data-cluster]")?.dataset.cluster;
+  if (cluster) el.dataset.cluster = cluster; else delete el.dataset.cluster;
+  owner.setAttribute("aria-describedby", "uiCard");
+  el.setAttribute("aria-label", owner.getAttribute("aria-label") || owner.textContent.trim().slice(0, 80) || "Details");
+  el.innerHTML = html;
+  el.hidden = false;
+  // Under the element where there is room, above it where there is not.
+  const rect = owner.getBoundingClientRect(), gap = 8, margin = 10;
+  const width = el.offsetWidth, height = el.offsetHeight;
+  const left = Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin));
+  const below = rect.bottom + gap;
+  const top = below + height <= window.innerHeight - margin ? below : Math.max(margin, rect.top - height - gap);
+  el.style.left = Math.round(left) + "px";
+  el.style.top = Math.round(top) + "px";
+  return true;
+}
 // A repaint or a new page can remove the element a tooltip belongs to, and no
 // browser then says the pointer left it; Firefox does not say focus left it
 // either. So the tooltip goes as soon as anything notices its element is gone (#834).
 function dropOrphanTooltip() {
   if (tooltipOwner && !tooltipOwner.isConnected) hideTooltip();
+  if (cardOwner && !cardOwner.isConnected) hideCard();
 }
 window.dropOrphanTooltip = dropOrphanTooltip;
+window.HOVER_CARDS = HOVER_CARDS;
+window.showCard = showCard;
+window.hideCard = hideCard;
+// A phone has no hover, and a touch ends with a pointerout as the finger lifts, so
+// touches are handled on pointerdown alone. A tap on something that opens a page,
+// a sidebar or a menu does that, with no tooltip naming it; a press and hold
+// shows its card instead. A tap on a status or a figure that does nothing else
+// shows its card or tooltip, which stays until the next tap elsewhere.
+const CARD_HOLD = 450;
+const TAP_ACTION = "button:not(:disabled),a[href],[onclick],[role=button],summary,select,input,textarea";
+let lastTouch = -Infinity;
+let holdTimer = 0;
+let holdFrom = null;
+let heldCard = null;
+const tapActs = el => !!el?.closest(TAP_ACTION);
+const touchedRecently = () => performance.now() - lastTouch < 800;
+function endHold() { clearTimeout(holdTimer); holdFrom = null; }
+function touchDown(e, card) {
+  lastTouch = performance.now();
+  heldCard = null;
+  endHold();
+  if (tooltipOwner && !tooltipOwner.contains(e.target)) hideTooltip();
+  if (card) {
+    if (card === cardOwner) return;
+    if (!tapActs(card)) { showCard(card); return; }
+    holdFrom = [e.clientX, e.clientY];
+    holdTimer = setTimeout(() => { holdFrom = null; if (card.isConnected && showCard(card)) heldCard = card; }, CARD_HOLD);
+    return;
+  }
+  const owner = tooltipTarget(e.target);
+  if (owner && !tapActs(owner)) showTooltip(owner);
+}
 document.addEventListener("pointerover", e => {
   dropOrphanTooltip();
+  if (e.pointerType === "touch") return;
+  const card = cardTarget(e.target);
+  if (card) {
+    if (card === cardOwner) { clearTimeout(cardHideTimer); return; }
+    if (!card.contains(e.relatedTarget)) { clearTimeout(cardTimer); cardTimer = setTimeout(() => card.isConnected && showCard(card), e.pointerType === "touch" ? 0 : CARD_DELAY); }
+    return;
+  }
   const owner = tooltipTarget(e.target);
   if (owner && !owner.contains(e.relatedTarget)) showTooltip(owner);
 });
-document.addEventListener("pointermove", dropOrphanTooltip, { passive: true });
+document.addEventListener("pointermove", e => {
+  dropOrphanTooltip();
+  if (holdFrom && Math.hypot(e.clientX - holdFrom[0], e.clientY - holdFrom[1]) > 10) endHold();
+}, { passive: true });
+document.addEventListener("pointerup", endHold);
+document.addEventListener("pointercancel", endHold);
+// The tap that ends a press and hold only showed the card, so the row's own
+// action does not run as well.
+document.addEventListener("click", e => {
+  if (heldCard && heldCard.contains(e.target)) { e.preventDefault(); e.stopImmediatePropagation(); }
+  heldCard = null;
+}, true);
+document.addEventListener("contextmenu", e => { if (touchedRecently() && cardTarget(e.target)) e.preventDefault(); });
 document.addEventListener("pointerout", e => {
   dropOrphanTooltip();
+  if (e.pointerType === "touch") return;
+  const card = cardTarget(e.target);
+  if (card && !card.contains(e.relatedTarget)) {
+    clearTimeout(cardTimer);
+    if (card === cardOwner && !$("#uiCard")?.contains(e.relatedTarget)) lingerCard();
+  }
   if (tooltipOwner && tooltipOwner.contains(e.target) && !tooltipOwner.contains(e.relatedTarget)) hideTooltip(tooltipOwner);
 });
-document.addEventListener("focusin", e => showTooltip(tooltipTarget(e.target)));
+// A tap anywhere but the card or its element closes the card.
+document.addEventListener("pointerdown", e => {
+  const inside = $("#uiCard")?.contains(e.target);
+  const card = cardTarget(e.target);
+  if (cardOwner && !inside && card !== cardOwner) hideCard();
+  if (e.pointerType === "touch" && !inside) touchDown(e, card);
+});
+document.addEventListener("keydown", e => { if (e.key === "Escape" && cardOwner) hideCard(); });
+document.addEventListener("focusin", e => {
+  if ($("#uiCard")?.contains(e.target)) { clearTimeout(cardHideTimer); return; }
+  // Focus that follows a tap was handled by the tap.
+  if (touchedRecently()) return;
+  const card = cardTarget(e.target);
+  if (card) { showCard(card); return; }
+  showTooltip(tooltipTarget(e.target));
+});
 document.addEventListener("focusout", e => {
+  if (cardOwner && (cardOwner.contains(e.target) || $("#uiCard")?.contains(e.target))) lingerCard();
   if (tooltipOwner && tooltipOwner.contains(e.target)) hideTooltip(tooltipOwner);
 });
-window.addEventListener("scroll", () => hideTooltip(), true);
-window.addEventListener("resize", () => hideTooltip());
+window.addEventListener("scroll", () => { hideTooltip(); hideCard(); }, true);
+window.addEventListener("resize", () => { hideTooltip(); hideCard(); });
 
 const ACTION_ICONS = [
   [/^logs?\b/, "log"], [/^console\b/, "console"], [/^edit\b/, "edit"], [/^(move|migrate)\b/, "move"],
@@ -79,7 +216,8 @@ function enhanceActions(root = document) {
   labelStackTables(root);
   sortTables(root);
   $$("button.btn", root).forEach(button => {
-    if ($(".btnicon", button)) return;
+    // A row's one labelled action is its words alone (design.md "Resource list").
+    if ($(".btnicon", button) || button.dataset.plain) return;
     const label = button.textContent.trim().replace(/^[＋↻←]+\s*/, "").toLowerCase();
     const match = ACTION_ICONS.find(([pattern]) => pattern.test(label));
     if (match) button.insertAdjacentHTML("afterbegin", icon(match[1]));
@@ -264,7 +402,9 @@ document.addEventListener("click", event => {
 
 // Node only (tests): the same names, for require(). The browser has no `module`.
 if (typeof module === "object" && module.exports) module.exports = {
-  tooltipOwner, tooltipTarget, hideTooltip, showTooltip, dropOrphanTooltip, ACTION_ICONS, enhanceActions,
+  tooltipOwner, tooltipTarget, hideTooltip, showTooltip, HOVER_CARDS, CARD_DELAY, CARD_LINGER, cardOwner, cardTimer, cardHideTimer,
+  cardTarget, cardFor, hideCard, lingerCard, showCard, dropOrphanTooltip, CARD_HOLD, TAP_ACTION, lastTouch, holdTimer,
+  holdFrom, heldCard, tapActs, touchedRecently, endHold, touchDown, ACTION_ICONS, enhanceActions,
   labelStackTables, SORT_UNITS, sortState, sortValue, sortRows, firstDataRow, sortBody, sortBar, saveSort,
   sortTables
 };

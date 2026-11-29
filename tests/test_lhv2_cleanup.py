@@ -9,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'server'))
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import homestead_lhv2_cleanup as C
+REAL_HOST = C.host   # before the tests put a stand-in in its place
 import homestead_kube as K
 from fakes.kube import Kube
 import homestead_capacity_review as REVIEW
@@ -306,6 +307,49 @@ class RefusalEndsTests(unittest.TestCase):
         power['status']='succeeded'
         self.assertEqual('failed',C.progress(item)[0]); self.assertFalse(self.cordoned('node-a')); self.assertIsNone(C.pending())
 
+    def test_a_power_jobs_cordon_on_its_host_leaves_the_refused_clean_up_its_uncordon(self):
+        # The clean-up refused while a power job held node-a; that job's own
+        # cordon step (a reviewed restart) ran on the already-cordoned host. It
+        # keeps the clean-up's mark, as on dev, so the clean-up still gives the
+        # host back once the power job ends. Only a person's Cordon or Uncordon
+        # on the Hosts page takes a job's mark away.
+        import homestead_lifecycle as L
+        import homestead_node_actions as NODE_ACTIONS
+        item=self.start_and_stop_v2()
+        power={'id':'power-1','kind':'node-power','status':'running','ref':{'node':'node-a','action':'reboot'}}
+        def cordon(m,p,b):
+            if power not in self.saved: self.kube.add(self.hugepage_pod('node-a')); self.saved.append(power)
+        self.kube.react('PATCH','/api/v1/nodes/node-a',cordon)
+        self.assertEqual('running',C.progress(item)[0]); self.assertTrue(self.cordoned('node-a'))
+        class Stop(Exception): pass
+        def drain(node,**kwargs): raise Stop()
+        with patch.object(L,'ksend',K.ksend),patch.object(L,'kget',K.kget),patch.object(L,'_bust',lambda *keys:None), \
+                patch.object(L,'NODE_POWER_ENABLED',True),patch.object(NODE_ACTIONS,'drain',drain):
+            with self.assertRaises(Stop):
+                NODE_ACTIONS.node_power('node-a','reboot',before_send=lambda:None,reviewed_pods=[])
+        self.assertEqual('cleanup-1',self.annotations('node-a').get(C.CORDONED_BY))
+        power['status']='succeeded'
+        self.assertEqual('failed',C.progress(item)[0]); self.assertFalse(self.cordoned('node-a'))
+        self.assertNotIn(C.CORDONED_BY,self.annotations('node-a')); self.assertIsNone(C.pending())
+
+    def test_a_hosts_page_uncordon_while_the_job_holds_the_host_lets_the_job_end(self):
+        # The person's Uncordon on the Hosts page clears the clean-up's mark with
+        # the cordon. The clean-up then finds no mark of its own: nothing to undo,
+        # no error, no second cordon, and the job still ends.
+        import homestead_lifecycle as L
+        from types import SimpleNamespace
+        item=self.start_and_stop_v2()
+        power={'id':'power-1','kind':'node-power','status':'running','ref':{'node':'node-a','action':'drain'}}
+        def cordon(m,p,b):
+            if power not in self.saved: self.kube.add(self.hugepage_pod('node-a')); self.saved.append(power)
+        self.kube.react('PATCH','/api/v1/nodes/node-a',cordon)
+        self.assertEqual('running',C.progress(item)[0]); self.assertTrue(self.cordoned('node-a'))
+        with patch.object(L,'ksend',K.ksend),patch.object(L,'_bust',lambda *keys:None):
+            L.ROUTES[('POST','/api/node/cordon')][1](SimpleNamespace(body={'node':'node-a','cordon':False},query={}))
+        self.assertNotIn(C.CORDONED_BY,self.annotations('node-a'))
+        power['status']='succeeded'
+        self.assertEqual('failed',C.progress(item)[0]); self.assertFalse(self.cordoned('node-a')); self.assertIsNone(C.pending())
+
     def test_a_host_someone_already_uncordoned_still_lets_the_job_end(self):
         item=self.start_and_stop_v2()
         power={'id':'power-1','kind':'node-power','status':'running','ref':{'node':'node-a','action':'drain'}}
@@ -413,6 +457,24 @@ class RefusalEndsTests(unittest.TestCase):
         self.assertFalse(self.cordoned('node-a')); self.assertEqual('complete',item['ref']['nodes'][0]['phase'])
         self.assertIsNone(C.pending()); C.require_idle()
 
+    def test_an_inspection_that_did_not_finish_puts_the_hosts_output_in_the_jobs_log(self):
+        item=self.start_and_stop_v2()
+        self.stage_error=OSError('host helper went away')
+        with self.assertRaises(OSError): C.progress(item)
+        self.stage_error=None
+        refusal=self.kube.object(C.CAP.LH+'/settings/v2-data-engine'); refusal['value']='true'; self.kube.add(refusal)
+        with patch.object(C.HOST,'run',return_value=('no result','Traceback (most recent call last)\nOSError: hugepages are busy')):
+            try:
+                REAL_HOST({'node':'node-a','uid':'u1'})
+            except Exception as error:
+                self.inspect_error=error
+        state,_,message=C.progress(item)
+        self.assertEqual('running',state)
+        self.assertIn("Host memory inspection did not finish on node-a. The host's output is in the job's Log",message)
+        self.assertNotIn('hugepages are busy',message)
+        self.assertEqual(['Traceback (most recent call last)','OSError: hugepages are busy'],
+                         [step['m'] for step in item.get('history',[]) if step.get('output')])
+
     def test_busy_hosts_and_failed_reads_still_retry_and_undo_nothing(self):
         item=self.start_and_stop_v2()
         self.kube.fail('/api/v1/pods',500)
@@ -431,7 +493,7 @@ class RefusalEndsTests(unittest.TestCase):
         refusal=self.kube.object(C.CAP.LH+'/settings/v2-data-engine'); refusal['value']='true'; self.kube.add(refusal)
         self.inspect_error=OSError('host unreachable')
         state,_,message=C.progress(item)
-        self.assertEqual('running',state); self.assertIn('turned on again',message); self.assertIn('node-a: host unreachable',message)
+        self.assertEqual('running',state); self.assertIn('turned on again',message); self.assertIn('node-a was not inspected (host unreachable)',message)
         self.assertTrue(self.cordoned('node-a')); self.assertIsNotNone(C.pending())
         self.inspect_error=None
         self.assertEqual('running',C.progress(item)[0])   # the receipt says restart-required

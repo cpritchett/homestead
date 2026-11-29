@@ -177,6 +177,18 @@ class StateTests(unittest.TestCase):
         self.assertNotIn("hostos:node-1:reboot", {fact["key"] for fact in HOST_OS.alert_facts()})
         self.assertEqual(["node-1"], HOST_OS.tick(now=10 ** 10 + 120), "a restarted host is read again at once")
 
+    def test_the_read_says_whether_the_host_runs_vms(self):
+        node = {"metadata": {"name": "node-1", "labels": {}}, "status": {"nodeInfo": {"bootID": "boot-a"}}}
+        HOST_OS.bind(lambda path: node, Host(UBUNTU), lambda force=False: {"distribution": "k3s"}, self.data)
+        self.assertIs(False, HOST_OS.read("node-1")["runs_vms"])
+        node["metadata"]["labels"]["kubevirt.io/schedulable"] = "true"
+        self.assertIs(True, HOST_OS.read("node-1")["runs_vms"])
+
+        def unreadable(path):
+            raise TimeoutError("timed out")
+        HOST_OS.bind(unreadable, Host(UBUNTU), lambda force=False: {"distribution": "k3s"}, self.data)
+        self.assertIsNone(HOST_OS.read("node-1")["runs_vms"], "unread: counts as running VMs")
+
     def test_what_needs_someone_is_an_alert(self):
         self.bind(Host(UBUNTU))
         HOST_OS.read("node-1")
@@ -302,8 +314,12 @@ class StateTests(unittest.TestCase):
     def test_an_unconfirmed_launch_seen_running_says_so_and_still_needs_its_own_result(self):
         host, ref, _ = self.start_timed_out()
         host.out = lambda script: "RUNNING\nunpacking\n" if 'echo "CODE' in script else UBUNTU
-        state = HOST_OS.status({"ref": ref}, now=ref["since"] + 60)
-        self.assertEqual(("running", "Installing on node-1: unpacking"), (state[0], state[2]))
+        item = {"ref": ref}
+        state = HOST_OS.status(item, now=ref["since"] + 60)
+        self.assertEqual(("running", "Installing updates on node-1. Its latest output is in the job's Log."),
+                         (state[0], state[2]))
+        self.assertEqual(["unpacking"], [step["m"] for step in item["history"] if step.get("output")],
+                         "the host's line goes to the job's Log, not to the job list")
         self.assertIn("unconfirmed", ref, "only a result with this launch's id proves it")
 
     def test_cancelling_an_unconfirmed_launch_claims_nothing_about_the_install(self):

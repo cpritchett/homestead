@@ -100,6 +100,7 @@ const DIALOGS = [
   // poll cannot swap its own in before the screenshot. Each entry starts with it reset (see audit()).
   ["jobs-running", "workloads", "STATE.data.operations=window.__demoOps=[{id:'run',kind:'image-update',title:'Update Immich',status:'running',message:'Waiting for the new pod',progress:45}];jobsDialog()"],
   ["jobs-host-gone-end", "dash", "STATE.data.operations=window.__demoOps=[{id:'host-gone',kind:'disk-v2-convert',title:'Prepare /dev/sdb for Longhorn V2',resource:{kind:'Node',name:'node-c'},status:'failed',message:'The erase helper is missing',dismissible:false,host_gone_endable:true}];hostGoneReview('host-gone')"],
+  ["jobs-vm-create-removal", "dash", "STATE.data.operations=window.__demoOps=[{id:'vm-create-left',kind:'vm-create',title:'Create VM web',resource:{kind:'VirtualMachine',namespace:'lab',name:'web'},status:'failed',message:'The VM save failed, or its outcome is uncertain.',dismissible:false,mutation_recovery:true}];vmCreateRemoveReview('vm-create-left')"],
   ["jobs-recovery", "workloads", "STATE.data.operations=window.__demoOps=[{id:'held',kind:'self-data-handoff',title:'Move Homestead data',status:'failed',message:'Copy stopped. Both volumes are retained.',dismissible:false,storage_recovery:true}];jobsDialog()"],
   ["jobs-empty", "workloads", "STATE.data.operations=window.__demoOps=[];jobsDialog()"],
   ["jobs-disconnected", "workloads", "STATE.data.operations=window.__demoOps=[{id:'run',title:'Update Immich',status:'running',message:'Waiting for the new pod',progress:null}];STATE.operationsStale=true;jobsDialog()"],
@@ -144,7 +145,7 @@ const DIALOGS = [
   ["cluster-shutdown-review", "cluster", "window.__demoShutdown=null;window.__demoShutdownBlocked=false;clusterShutdown()"],
   ["cluster-shutdown-blocked", "cluster", "window.__demoShutdown=null;window.__demoShutdownBlocked=true;clusterShutdown()"],
   ["cluster-shutdown-progress", "cluster", "api('/api/cluster/shutdown',{method:'POST'}).then(r=>clusterShutdownProgress(r.state))"],
-  ["cluster-shutdown-disconnected", "cluster", "api('/api/cluster/shutdown',{method:'POST'}).then(r=>{clusterShutdownProgress(r.state);clearTimeout(shutdownTimer);shutdownPaint(r.state,true)})"],
+  ["cluster-shutdown-disconnected", "cluster", "api('/api/cluster/shutdown',{method:'POST'}).then(r=>{clusterShutdownProgress(r.state);shutdownStop();shutdownPaint(r.state,true)})"],
   ["bug-record", "settings", "bugStart()"],
   ["bug-comment", "settings", "bugDescribe('0123456789abcdef0123456789abcdef')"],
   ["bug-review", "settings", "bugReview('0123456789abcdef0123456789abcdef')"],
@@ -198,6 +199,10 @@ const DIALOGS = [
   ["workload-edit-environment", "workloads", "wlEdit('lab','home-assistant')", "stepGo('e_steps',2)"],
   ["workload-edit-storage", "workloads", "wlEdit('lab','frigate')", "stepGo('e_steps',3)"],
   ["workload-edit-review", "workloads", "wlEdit('lab','frigate')", "text:Review changes"],
+  // The worst case of the stored values a save deletes: five, from two containers, one of them removed.
+  ["workload-edit-removed-values", "workloads", "wlEdit('lab','home-assistant')", "window.__demoStoredValues={'mqtt-sidecar':['MQTT_PASSWORD']};editReview({ns:'lab',name:'home-assistant',remove_containers:['mqtt-sidecar'],containers:[{original_name:'home-assistant',name:'home-assistant',env:{TZ:'UTC'},secret_env:['HOME_ASSISTANT_TOKEN','PLUS_API_KEY','DB_PASSWORD','WEBHOOK_SECRET']}]}).finally(()=>{delete window.__demoStoredValues})"],
+  // When the review cannot read the app's Secret, it cannot be saved from.
+  ["workload-edit-removed-unread", "workloads", "wlEdit('lab','frigate')", "window.__demoSecretUnread=true;editReview({ns:'lab',name:'frigate',containers:[{original_name:'frigate',name:'frigate',env:{TZ:'UTC'},secret_env:['PLUS_API_KEY']}]}).finally(()=>{delete window.__demoSecretUnread})"],
   ["workload-storage-copy", "workloads", "wlEdit('lab','frigate')", "editReview({ns:'lab',name:'frigate',containers:[{name:'frigate',volumes:[{path:'/media/frigate',source:'camera-data',sub_path:'recordings',copy_from:{claim:'frigate-recordings'}}]}]})"],
   ["vm-migrate", "vms", "vmMove('default','home-assistant-os')"],
   ["vm-new", "vms", "vmNew()"],
@@ -231,7 +236,8 @@ const DIALOGS = [
   ["vm-cluster-copy-devices", "settings", "settingsTab('fleet')", "moveReview('branch','vm','gpu-desktop','copy','default')", "const select = document.querySelector('[aria-label=\"Destination device for display\"]'); select.value = 'homestead.io/pci-10de-1e87'; select.dispatchEvent(new Event('change', { bubbles: true }));"],
   ["container-cluster-copy", "settings", "settingsTab('fleet')", "moveReview('branch','container','frigate','copy','lab')"],
   ["vm-cluster-copy-picker", "vms", "[...document.querySelectorAll('[onclick]')].find(e => e.getAttribute('onclick').includes('moveToCluster(') && e.getAttribute('onclick').includes(\"'copy'\")).click()"],
-  ["container-cluster-copy-picker", "workloads", "[...document.querySelectorAll('[onclick]')].find(e => e.getAttribute('onclick').includes('moveToCluster(') && e.getAttribute('onclick').includes(\"'copy'\")).click()"],
+  // Copy to cluster is in an app's details sidebar.
+  ["container-cluster-copy-picker", "workloads", "openDetails('app', workloadRowKey(STATE.data.wl.find(w => !w.self && !w.platform && !w.homestead && !w.managed_smb && !w.managed_nfs)));[...document.querySelectorAll('#detailsPanel [onclick]')].find(e => e.getAttribute('onclick').includes('moveToCluster(') && e.getAttribute('onclick').includes(\"'copy'\")).click()"],
   ["vip-add", "network", "vipAdd()"],
   ["host-bond", "network", "hostBondDialog('harvester-node1')"],
   ["smart-disk", "nodes", "smartDisk('harvester-node1','nvme0n1')"],
@@ -250,11 +256,11 @@ const DIALOGS = [
   ["portal-edit", "portal", "portalEdit()"],
   ["backup-storage-setup", "protect", "objectStoreSetup()"],
   ["protect-job-new", "protect", "lhJob()"],
-  ["protect-job-edit", "protect", "click:lhJob({"],
+  ["protect-job-edit", "protect-schedules", "click:lhJob({"],
   ["protection-plans", "protect", "lhPlans()"],
   ["weekly-trim-time", "protect", "weeklyTrimTime()"],
   ["protect-group", "protect", "lhGroup()"],
-  ["protect-covered", "protect", "click:lhCovered"],
+  ["protect-covered", "protect-schedules", "click:lhCovered"],
   ["protect-assign", "protect", "click:lhAssign"],
   ["snapshots", "storage", "lhSnaps('pvc-demo-frigate','frigate-config')"],
   ["snapshot-files-v1", "storage", "window.__demoSnapshotV2=false;snapshotFiles('pvc-demo-frigate','daily-snapshot')"],
@@ -379,6 +385,8 @@ const DIALOGS = [
   ["config-backup", "settings", "configBackup()"],
   ["config-restore", "settings", "configRestore()"],
   ["config-restore-parts", "settings", "configRestore()", "configRestoreParts({homestead:'2.8.209',site:'Main site',created:'2026-09-26T21:40:00Z',parts:[{id:'settings',label:'Settings',detail:'Site name, health thresholds',state:'same',restorable:true,default:true},{id:'users',label:'Users and roles',detail:'Every account, its role and password',caution:'Replaces every account and password with those in the backup, and signs everyone out.',state:'differs',restorable:true,default:false},{id:'ipam',label:'IP addresses',detail:'Subnets and documented addresses',state:'differs',restorable:true,default:true},{id:'vmstore',label:'VM image store',detail:'The cloud images kept',state:'empty',restorable:false,default:true}]})"],
+  // The longest result: the first part fails with the cluster's full error and every other part waits.
+  ["config-restore-stopped", "settings", "configRestore()", "configRestoreResult({ok:false,restored:[],skipped:['VM image store'],detail:'The restore stopped at Users and roles, which may be partly restored.',parts:[{id:'users',label:'Users and roles',state:'failed',detail:'Writing this part failed, so it may be partly restored. Restore it again from the same backup. Error from homestead-auth: Operation cannot be fulfilled on secrets homestead-auth: the object has been modified; please apply your changes to the latest version and try again'},...[['settings','Settings'],['hardware','Hardware features'],['vips','Virtual IPs'],['ipam','IP addresses'],['mqtt','MQTT'],['portal','Portal'],['shares','Network shares'],['sources','Import sources']].map(([id,label])=>({id,label,state:'not_started',detail:''})),{id:'vmstore',label:'VM image store',state:'skipped',detail:''}]})"],
   ["move-to-cluster", "workloads", "moveToCluster('container','frigate')"],
   ["jobs-completed-data-moves", "dash", "STATE.data.operations=window.__demoOps=[{id:'data-done',kind:'self-data-handoff',title:'Move Homestead data',resource:{namespace:'lab',kind:'PersistentVolumeClaim'},status:'succeeded',progress:100,message:'Homestead is ready on the new volume. The original volume is retained.',dismissible:true},{id:'data-recovered',kind:'self-data-handoff',title:'Move Homestead data',resource:{namespace:'lab',kind:'PersistentVolumeClaim'},status:'cancelled',progress:100,message:'Recovered Homestead on its original volume. Both data volumes and the recovery audit are retained.',dismissible:true}];renderOperations();jobsDialog()"],
 ];

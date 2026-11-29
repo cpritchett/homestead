@@ -25,6 +25,47 @@ function clusterNodeCard(node) {
   </article>`;
 }
 
+/* The page's one line (Nov 2026 mockup): how the platform is, how many hosts
+   are ready and how many voting hosts can fail, and the versions. */
+function clusterSummary(report) {
+  const cp = report.control_plane || {}, versions = report.versions || {}, nodes = report.nodes || [];
+  const ready = nodes.filter(n => n.ready).length, margin = cp.quorum_margin;
+  const head = report.state === "healthy" ? "The platform is healthy." : report.state === "critical" ? "The platform needs action." : "The platform has items to check.";
+  const votes = margin === null || margin === undefined ? "" : margin === 0 ? ", and no voting host can fail" : `, and ${margin} voting host${margin === 1 ? "" : "s"} can fail`;
+  const platform = STATE.platform && !STATE.platform.harvester ? (STATE.platform.version ? `${platformName(STATE.platform)} v${STATE.platform.version}` : "")
+    : versions.harvester ? `Harvester v${versions.harvester}` : "";
+  const kube = versions.kubernetes ? `Kubernetes v${String(versions.kubernetes).replace(/\+.*$/, "")}` : "";
+  return UI.summary({ head: `<b>${head}</b>`, parts: [
+    { text: `${ready} of ${nodes.length} host${nodes.length === 1 ? " is" : "s are"} ready${votes}.${[platform, kube].filter(Boolean).length ? ` ${[platform, kube].filter(Boolean).join(", ")}.` : ""}`, note: true }],
+    narrow: { parts: [] } });
+}
+
+/* The hosts in one line, as the Hosts page has them in full: how many are
+   ready and take apps, and each one that is not, or is under pressure. */
+function clusterHostsLine(report) {
+  const nodes = report.nodes || [], ready = nodes.filter(n => n.ready && n.schedulable !== false);
+  const trouble = nodes.filter(n => !n.ready || n.pressure?.length || n.schedulable === false);
+  const words = n => !n.ready ? "is not ready" : n.pressure?.length ? `is under ${n.pressure.join(" and ").replace(/Pressure/g, " pressure").toLowerCase()}` : "is cordoned";
+  return `<div class="card flat cluster-hosts-line"><i class="share-dot ${trouble.some(n => !n.ready) ? "bad" : ""}" aria-hidden="true"></i>
+    <div><b>${ready.length} of ${nodes.length} host${nodes.length === 1 ? " is" : "s are"} ready</b> <span class="dim">and accept${ready.length === 1 ? "s" : ""} apps and VMs.</span>
+      ${trouble.map(n => `<span class="${!n.ready ? "sum-bad" : "sum-warn"}">${esc(`${n.name} ${words(n)}.`)}</span>`).join(" ")}</div>
+    <button type="button" class="linkish" onclick="go('nodes')">Hosts ›</button></div>`;
+}
+
+/* A platform service as a chip: its health as a dot, its copies on hover. */
+function clusterServiceChip(service) {
+  const tone = service.state === "healthy" ? "ok" : service.state === "attention" ? "warn" : service.pods ? "bad" : "neutral";
+  return `<span class="cluster-service-chip" tabindex="0" data-card="cluster-service|${esc(service.id || service.name)}"><i class="share-dot ${tone === "ok" ? "" : tone === "neutral" ? "off" : "bad"}" aria-hidden="true"></i>${esc(service.name)}</span>`;
+}
+if (typeof HOVER_CARDS === "object") HOVER_CARDS["cluster-service"] = id => {
+  const s = ((STATE.data.cluster || {}).services || []).find(x => (x.id || x.name) === id);
+  if (!s) return "";
+  return UI.card({ title: s.name, chipHtml: clusterPill(s.state, s.state === "attention" ? "Partial" : s.state), rows: [
+    ["Copies ready", s.pods ? esc(`${s.ready} of ${s.pods} pods`) : "Not found", "layers"],
+    ["Needed", s.required ? "Yes: the cluster depends on it" : "No: only some features use it", "info"],
+  ] });
+};
+
 function clusterServiceCard(service) {
   const detail = service.pods ? `${service.ready} of ${service.pods} pods ready` : "Not found";
   return `<article class="cluster-service ${esc(service.state)}">
@@ -57,36 +98,30 @@ async function viewCluster() {
   const margin = cp.quorum_margin;
   const marginCopy = margin === null || margin === undefined ? "Unknown" : margin === 0 ? "None can fail" : `${margin} can fail`;
   const serviceRows = (report.services || []).filter(service => service.pods || service.required);
-  paint(`${UI.pageHeader(`Cluster`, `The health of Harvester and Kubernetes, separate from the health of the apps`, `${moreMenu([{ label: "Shut down cluster…", icon: "power", run: "clusterShutdown()", need: "admin", danger: true }, { label: "Remove a host", icon: "trash", run: "clusterRemovePick()", need: "admin", danger: true }])}
+  const healthyServices = serviceRows.filter(s => s.state === "healthy").length;
+  paint(`${UI.pageHeader(`Cluster`, clusterSummary(report), `${moreMenu([{ label: "Shut down cluster…", icon: "power", run: "clusterShutdown()", need: "admin", danger: true }, { label: "Remove a host", icon: "trash", run: "clusterRemovePick()", need: "admin", danger: true }])}
       <button class="btn pri" data-need="admin" onclick="clusterOnboarding()">${icon("plus")}Add a host</button>`)}
-
-  ${summaryLine("cluster", [
-      clusterPill(report.state, report.state === "healthy" ? "Platform healthy" : report.state === "critical" ? "Platform needs action" : "Items to check"),
-      `Control plane <b>${cp.ready ?? 0} of ${cp.total ?? 0}</b> ready`, `Voting hosts: ${esc(marginCopy)}`,
-      versions.kubernetes ? `Kubernetes <b>v${esc(versions.kubernetes)}</b>` : ""],
-    `<p class="dim small" style="margin:0 0 10px">${esc(report.summary)}</p>
-  <div class="cluster-facts">
-    ${STATE.platform && !STATE.platform.harvester
-      ? `<section><span>${esc(platformName(STATE.platform))}</span><b>${STATE.platform.version ? `v${esc(STATE.platform.version)}` : "Not reported"}</b><small>Kubernetes distribution</small></section>`
-      : `<section><span>Harvester</span><b>${versions.harvester ? `v${esc(versions.harvester)}` : "Not reported"}</b><small>Host operating platform</small></section>`}
-    <section><span>Kubernetes</span><b>${versions.kubernetes ? `v${esc(versions.kubernetes)}` : "Not reported"}</b><small>Cluster API version</small></section>
-    <section><span>Control plane</span><b>${cp.ready ?? 0}/${cp.total ?? 0} ready</b><small>API and scheduling hosts</small></section>
-    <section><span>Cluster votes ${tip("How many more voting hosts can fail before the cluster stops working. Kubernetes stores the cluster state in etcd, and a majority of its members (quorum) must be running.")}</span><b>${esc(marginCopy)}</b><small>${cp.etcd_ready ?? 0} of ${cp.etcd_total ?? 0} ready · ${cp.quorum_needed ?? "—"} needed</small>${etcdMembersHtml(cp, can("admin"))}</section>
-  </div>`)}
 
   ${(report.unavailable || []).length ? `<div class="note"><b>Some platform data is missing.</b> ${esc(report.unavailable.map(row => row.section).join(", "))} could not be read. The other sections are current.</div>` : ""}
 
 
 
-  <section class="card flat" id="clusterHealth">${UI.moduleHeader("Health", "Suggestions for the cluster, most important first", UI.button("Refresh", "HealthInsights.load(true)"))}<div data-insight="full">${HealthInsights.fullBody()}</div></section>
+  <section class="card flat" id="clusterHealth">${UI.moduleHeader("Suggestions", "For the cluster, most important first")}<div data-insight="full">${HealthInsights.fullBody()}</div></section>
+  ${clusterHostsLine(report)}
   <div class="cluster-layout">
-    <section class="card flat cluster-wide">${UI.moduleHeader(`Hosts and capacity pressure`, `Roles, whether each host takes new apps, resource use, and Kubernetes pressure conditions`, `${clusterPill((report.capacity?.unready || []).length ? "critical" : (report.capacity?.pressure || []).length ? "attention" : "healthy",
-        `${(report.nodes || []).filter(node => node.ready).length}/${(report.nodes || []).length} ready`)}`)}
-      <div class="cluster-node-grid">${(report.nodes || []).map(clusterNodeCard).join("") || '<div class="empty">No hosts reported.</div>'}</div></section>
+    <section class="card flat cluster-wide">${UI.moduleHeader(`Platform services`, ``)}
+      <div class="cluster-service-chips">${serviceRows.map(clusterServiceChip).join("") || '<div class="empty">The list of system services is unavailable.</div>'}</div>
+      <div class="dim xs cluster-legend">${healthyServices === serviceRows.length ? `All ${serviceRows.length} services are healthy.` : `${healthyServices} of ${serviceRows.length} services are healthy.`} A service's copies show on hover.${serviceRows.some(s => !s.pods) ? " “Not found” is not treated as failed: some Harvester releases package or label components differently." : ""}</div></section>
 
-    <section class="card flat cluster-wide">${UI.moduleHeader(`Critical platform services`, `System pods, grouped by the job they do`, ``)}
-      <div class="cluster-service-grid">${serviceRows.map(clusterServiceCard).join("") || '<div class="empty">The list of system services is unavailable.</div>'}</div>
-      <div class="dim xs cluster-legend">“Not observed” is not treated as failed: some Harvester releases package or label components differently.</div></section>
+    <div class="cluster-wide">${UI.more("Control plane and votes", `<p class="dim small" style="margin:0 0 10px">${esc(report.summary)}</p>
+      <div class="cluster-facts">
+        ${STATE.platform && !STATE.platform.harvester
+          ? `<section><span>${esc(platformName(STATE.platform))}</span><b>${STATE.platform.version ? `v${esc(STATE.platform.version)}` : "Not reported"}</b><small>Kubernetes distribution</small></section>`
+          : `<section><span>Harvester</span><b>${versions.harvester ? `v${esc(versions.harvester)}` : "Not reported"}</b><small>Host operating platform</small></section>`}
+        <section><span>Kubernetes</span><b>${versions.kubernetes ? `v${esc(versions.kubernetes)}` : "Not reported"}</b><small>Cluster API version</small></section>
+        <section><span>Control plane</span><b>${cp.ready ?? 0}/${cp.total ?? 0} ready</b><small>API and scheduling hosts</small></section>
+        <section><span>Cluster votes ${tip("How many more voting hosts can fail before the cluster stops working. Kubernetes stores the cluster state in etcd, and a majority of its members (quorum) must be running.")}</span><b>${esc(marginCopy)}</b><small>${cp.etcd_ready ?? 0} of ${cp.etcd_total ?? 0} ready · ${cp.quorum_needed ?? "—"} needed</small>${etcdMembersHtml(cp, can("admin"))}</section>
+      </div>`)}</div>
 
     <section class="card flat">${UI.moduleHeader(`Certificates and requests`, `Kubernetes certificate signing requests. Secret material is never shown.`, `${clusterPill(certs.state, certs.state)}`)}
       <div class="cluster-mini-stats"><span><b>${certs.pending || 0}</b> pending</span><span><b>${certs.failed || 0}</b> denied / failed</span><span><b>${certs.expiring || 0}</b> nearing requested lifetime</span></div>
@@ -149,18 +184,20 @@ const COMPONENT_HOW = {
 function componentRow(c) {
   const running = (STATE.data.operations || []).find(op => op.kind === "platform-upgrade" && !["succeeded", "failed", "cancelled"].includes(op.status)
     && op.title.startsWith(`Upgrade ${c.name} `));
-  const state = c.id === "cluster" && c.how === "harvester" ? ""
-    : !c.installed ? UI.chip("not reported", "neutral", { size: "slim" })
-    : c.behind ? UI.chip(`${c.newest} is out`, c.next ? "warn" : "neutral", { size: "slim", tip: c.next ? "" : c.note || "" }) : UI.chip("up to date", "ok", { size: "slim" });
+  const harvester = c.id === "cluster" && c.how === "harvester";
+  // One line: the version it runs, the one offered next, and one reason.
+  const version = !c.installed ? UI.chip("not reported", "neutral", { size: "slim" })
+    : `<b class="mono">${esc(c.installed)}</b>${c.next ? ` → <b class="mono">${esc(c.next)}</b>`
+      : harvester || c.behind ? "" : ` ${UI.chip("up to date", "ok", { size: "slim" })}`}`;
+  const reason = componentReason(c);
   const nodes = c.mixed && c.nodes ? `<div class="dim xs">${Object.entries(c.nodes).map(([n, v]) => `${esc(n)} ${esc(v)}`).join(" · ")}</div>` : "";
   const action = running ? UI.chip("upgrading", "info", { size: "slim" })
-    : c.next ? `<button class="btn sm pri" data-need="admin" onclick="componentUpgrade(${jsq(c.id)})">Upgrade to ${esc(c.next)}</button>`
+    : c.next ? `<button class="btn sm pri" data-need="admin" onclick="componentUpgrade(${jsq(c.id)})">Upgrade</button>`
     : c.can_manage ? `<button class="btn sm" data-need="admin" onclick="componentManageOperator(${jsq(c.id)})">Enable upgrades</button>` : "";
   return `<div class="release-row component-row"><div>
-      <span class="cluster-kicker">${esc(c.name.toUpperCase())}</span>
-      <div><b class="mono">${esc(c.installed || "—")}</b> ${state}
-        ${c.phase && c.phase !== "Deployed" ? UI.chip(c.phase, "warn", { size: "slim" }) : ""}</div>
-      <div class="dim xs">${esc(c.note || COMPONENT_HOW[c.how] || "")}${c.steps_left ? ` · ${esc(c.next)} first, then on to ${esc(c.newest)}: one minor version at a time` : ""}${c.error ? ` · could not check for releases: ${esc(c.error)}` : ""}</div>
+      <span class="cluster-kicker" title="${esc(c.note || COMPONENT_HOW[c.how] || "")}">${esc(c.name.toUpperCase())}</span>
+      <div>${version}${c.phase && c.phase !== "Deployed" ? ` ${UI.chip(c.phase, "warn", { size: "slim" })}` : ""}${reason ? ` <span class="dim xs">· ${reason}</span>` : ""}</div>
+      ${c.error ? `<div class="dim xs">Could not check for releases: ${esc(c.error)}</div>` : ""}
       ${nodes}${running ? "" : componentCheckLine(c)}</div>
     <div class="row">${c.id === "longhorn" ? actionBar([
       !running && c.next && {label:`Upgrade to ${c.next}`,run:`componentUpgrade(${jsq(c.id)})`,need:'admin'},
@@ -168,6 +205,73 @@ function componentRow(c) {
       c.notes_url && {label:'Release notes',run:`window.open(${jsq(safeHref(c.notes_url))},'_blank','noopener,noreferrer')`}
     ]) : `${c.notes_url ? `<a class="btn sm" href="${safeHref(c.notes_url)}" target="_blank" rel="noopener noreferrer">${icon("ext")}Release notes</a>` : ""}${action}`}</div></div>`;
 }
+
+/* The one reason after the versions: the steps still to come, the newer
+   versions held back by the validated-versions list, or who upgrades it. */
+function componentReason(c) {
+  const held = c.held || [];
+  const bad = held.find(h => h.status === "bad");
+  const untested = held.filter(h => h.status !== "bad");
+  const parts = [];
+  if (c.steps_left && c.next && !held.some(h => h.version === c.newest)) parts.push(`then on to ${esc(c.newest)}, one minor version at a time`);
+  if (bad) parts.push(`<span title="${esc(bad.reason || "")}">${esc(bad.version)} held back: ${esc(bad.reason && bad.reason.length <= 60 ? bad.reason : "known to break something")}</span>`);
+  if (untested.length) parts.push(`${esc(untested[0].version)}${untested.length > 1 ? ` and ${untested.length - 1} more` : ""} not tested yet`);
+  if (!held.length && c.versions_note) parts.push(esc(c.versions_note));
+  if (!parts.length && c.behind && !c.next) {
+    const how = c.note || COMPONENT_HOW[c.how] || "upgraded elsewhere";
+    parts.push(`${esc(c.newest)} is out, ${esc(how.charAt(0).toLowerCase() + how.slice(1))}`);
+  }
+  return parts.join(" · ");
+}
+
+/* Settings > Updates: one choice, validated versions only or the newest, for
+   the platform parts and the host kernels together; split on request
+   (homestead_validated keeps the two apart). */
+async function validatedVersionsPaint() {
+  const host = $("#validatedVersionsCard");
+  if (!host) return;
+  let r;
+  try { r = await api("/api/updates/validated"); }
+  catch (e) { host.innerHTML = `${UI.moduleHeader("Which versions to install", "", "")}${UI.callout("bad", "Homestead could not read its list of tested versions.", esc(e.message))}`; return; }
+  STATE.data.validated = r;
+  const s = r.settings, split = STATE.validatedSplit || s.platform !== s.host;
+  const choose = kind => `<div class="answer-modes boxed">${[
+      ["validated", "Validated only", "Waits until Homestead has tested a version, and never offers one known to break something."],
+      ["any", "Newest", "Offers each version as soon as it is published, one minor version at a time."],
+    ].map(([value, label, help]) => `<label class="answer-mode"><input type="radio" name="vv_${kind}" value="${value}" ${s[kind] === value ? "checked" : ""} data-need="admin" onchange="validatedVersionsSave()">
+      <span><b>${label}${value === "validated" ? ` ${UI.chip("recommended", "ok", { size: "slim" })}` : ""}</b><span class="dim small">${help}</span></span></label>`).join("")}</div>`;
+  const from = r.source === "downloaded" ? "downloaded" : "built into this release";
+  host.innerHTML = `${UI.moduleHeader("Which versions to install",
+      split ? "" : "For k3s, RKE2, Longhorn, KubeVirt and CDI, and for host kernels.",
+      r.stale ? UI.chip("list out of date", "warn") : "")}
+    ${split ? `<div class="cluster-kicker">K3S, RKE2, LONGHORN, KUBEVIRT AND CDI</div>${choose("platform")}
+      <div class="cluster-kicker" style="margin-top:12px">HOST KERNELS</div>${choose("host")}` : choose("platform")}
+    <div class="dim xs" style="margin-top:10px">Tested list from ${esc(r.generated.slice(0, 10))}, ${esc(from)}. Host kernels are tested on Ubuntu 26.04; on other systems, kernel updates work as before.
+      ${r.error ? `The last download failed: ${esc(r.error)}` : ""}
+      <button class="linkish" data-need="admin" onclick="validatedVersionsSplit(${split ? "false" : "true"})">${split ? "Use one choice for both" : "Choose separately for host kernels"}</button></div>`;
+  if (window.applyRole) applyRole();
+}
+window.validatedVersionsPaint = validatedVersionsPaint;
+
+window.validatedVersionsSplit = on => {
+  STATE.validatedSplit = on;
+  const s = STATE.data.validated?.settings;
+  if (!on && s && s.platform !== s.host) return validatedVersionsSave();
+  validatedVersionsPaint();
+};
+
+window.validatedVersionsSave = async () => {
+  const picked = kind => document.querySelector(`input[name="vv_${kind}"]:checked`)?.value;
+  const platform = picked("platform");
+  const host = STATE.validatedSplit ? picked("host") || platform : platform;
+  try {
+    await api("/api/updates/validated/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ platform, host }) });
+    toast("Saved", "ok");
+    clusterComponentsPaint(true);
+  } catch (e) { toast(e.message, "bad"); }
+  validatedVersionsPaint();
+};
 
 function componentsCard(r, settings = false) {
   const rows = (r.components || []).filter(c => !(r.harvester && c.id === "cluster"));
@@ -390,21 +494,28 @@ function componentCheckList(r) {
       "No known breaks" is not a guarantee, so read the release notes too.</p>`;
 }
 
-function componentCheckLine(c) {
-  const r = c.check;
-  if (!r) return "";
+/* The verdict and its top finding, in one line. */
+function componentVerdict(r) {
   const [label, tone] = CHECK_VERDICT[r.verdict] || CHECK_VERDICT.unchecked;
   const top = ["block", "warn", "unknown"].map(level => (r.findings || []).find(f => f.level === level)).find(Boolean);
   const said = top ? top.title : r.verdict === "clear" ? `Nothing in Homestead's table breaks ${r.to} here`
     : r.verdict === "unchanged" ? `Nothing in Homestead's table gets worse with ${String(r.to).split("+")[0]}.` : `Homestead's table says nothing about ${r.to}`;
-  return `<div class="component-check">${UI.chip(label, tone, { size: "slim" })}<span class="dim xs">${esc(said)}</span></div>
+  return `<div class="component-check">${UI.chip(label, tone, { size: "slim" })}<span class="dim xs">${esc(said)}</span></div>`;
+}
+
+/* On the row, the verdict only when it asks for attention; the details are
+   one click away, and the upgrade review always shows the verdict. */
+function componentCheckLine(c) {
+  const r = c.check;
+  if (!r) return "";
+  return `${["blocked", "check"].includes(r.verdict) ? componentVerdict(r) : ""}
     ${(r.findings || []).length ? UI.more(`What ${r.to} changes`, componentCheckList(r), false, `component-check-${c.id}`) : ""}`;
 }
 
-/* The upgrade review's part: every finding, and a tick when one blocks. */
+/* The upgrade review's part: the verdict, every finding, and a tick when one blocks. */
 function componentCheckSection(r) {
   if (!r) return "";
-  return UI.section("Before upgrading", componentCheckList(r))
+  return UI.section("Before upgrading", componentVerdict(r) + componentCheckList(r))
     + (r.verdict === "blocked" ? UI.ack("cmp_check_ack", "The problems with this upgrade were read. Continue anyway.") : "");
 }
 
