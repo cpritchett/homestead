@@ -246,6 +246,9 @@ class JoinRaceTests(unittest.TestCase):
         state, key = self.a.fleet._load(fresh=True)
         self.assertEqual(held, key)
         self.assertNotEqual(self.a.fleet._key_id(key), state[self.a.fleet.KEY_ID])
+        # Join reads the candidate's fleet before checking the source key.
+        # Initialize it here so that read does not look like a key transfer.
+        self.b.fleet._ensure()
         before = self.b.fleet._load(fresh=True)
         with mock.patch.object(self.a.fleet, "KEY_SETTLE", 0.3), \
                 self.assertRaisesRegex(ValueError, "key change is not finished"):
