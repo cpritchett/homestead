@@ -1216,7 +1216,7 @@ have yet. Grant it once, wherever you use `kubectl` (a Rancher
 **Kubectl Shell** will do):
 
 ```bash
-kubectl apply -f https://raw.githubusercontent.com/homestead-lab/homestead/v2.9.1-dev.6/deploy/rbac.yaml
+kubectl apply -f https://raw.githubusercontent.com/homestead-lab/homestead/v2.9.1-dev.7/deploy/rbac.yaml
 ```
 
 `deploy/rbac.yaml` holds only the permissions - the ServiceAccount, roles and
@@ -1227,7 +1227,7 @@ it cannot update its role.
 Command-line deployment is also available:
 
 ```bash
-TAG=2.9.1-dev.6 HOST=rancher@your-harvester-node ./scripts/deploy.sh
+TAG=2.9.1-dev.7 HOST=rancher@your-harvester-node ./scripts/deploy.sh
 ```
 
 ## Image update behaviour
@@ -1367,7 +1367,12 @@ now, back up now, or restore.
 The weekly trim is Homestead's own: once a week, Saturday at 04:00 UTC unless
 moved, a `weekly-trim` job trims every attached Longhorn volume through
 Longhorn's `trimFilesystem` action, one at a time, and skips detached volumes
-and VM disks (Block volumes), naming them. **Housekeeping** shows the last
+and VM disks (Block volumes), naming them. A shared (ReadWriteMany) volume is
+trimmed on its host instead: Longhorn stops a shared volume's trim after one
+minute, which is too short for a large volume on hard disks, so Homestead runs
+`fstrim` through the volume's share-manager mount itself, in 4 GiB sections,
+over as many job steps as it takes. **Trim now** on a shared volume starts the
+same job for that one volume. **Housekeeping** shows the last
 result, **Run now**, **Change time** and the switch (`GET /api/weekly-trim`,
 `POST /api/weekly-trim/run` for operators, `POST /api/weekly-trim/settings`
 with `enabled`, or `weekday` 0-6 from Monday and `hour` 0-23 in UTC, for
@@ -2336,10 +2341,10 @@ docs/wiki/                    the wiki's pages, published by .github/workflows/w
 
 Every `vMAJOR.MINOR.PATCH` tag runs the full test suite and publishes an
 `amd64`/`arm64` image to GitHub Container Registry with SBOM and provenance.
-For a release such as `v2.9.1-dev.6`, the workflow publishes:
+For a release such as `v2.9.1-dev.7`, the workflow publishes:
 
 ```text
-ghcr.io/homestead-lab/homestead:2.9.1-dev.6
+ghcr.io/homestead-lab/homestead:2.9.1-dev.7
 ghcr.io/homestead-lab/homestead:2.8
 ghcr.io/homestead-lab/homestead:2
 ghcr.io/homestead-lab/homestead:latest
@@ -2350,8 +2355,8 @@ The workflow authenticates with its short-lived `GITHUB_TOKEN`; no registry
 password is stored in the repository. Create and publish a release with:
 
 ```bash
-git tag v2.9.1-dev.6
-git push origin v2.9.1-dev.6
+git tag v2.9.1-dev.7
+git push origin v2.9.1-dev.7
 ```
 
 The official Homestead package is public and can be pulled without registry credentials.

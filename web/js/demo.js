@@ -448,8 +448,8 @@
     // Homestead itself: its Stop asks first, since it takes this page with it.
     { name: "homestead", ns: "lab", kind: "Deployment", group: "Homestead", self: true, platform: "Homestead", homestead: "self", desired: 1, ready: 1, uptime: 86400,
       cpu: 0.04, mem_mb: 88, nodes: ["harvester-node1"], hardware: [],
-      images: ["ghcr.io/homestead-lab/homestead:2.9.1-dev.6"], ports: [{ port: 8088, ip: "192.0.2.242" }],
-      pod_count: 1, container_count: 1, pods: [pod("homestead", "harvester-node1", "ghcr.io/homestead-lab/homestead:2.9.1-dev.6")] },
+      images: ["ghcr.io/homestead-lab/homestead:2.9.1-dev.7"], ports: [{ port: 8088, ip: "192.0.2.242" }],
+      pod_count: 1, container_count: 1, pods: [pod("homestead", "harvester-node1", "ghcr.io/homestead-lab/homestead:2.9.1-dev.7")] },
     { name: "homestead-smb", ns: "lab", kind: "Deployment", group: "Homestead", managed_smb: true, platform: "Homestead", homestead: "smb",
       desired: 1, ready: 1, uptime: 86400, cpu: 0.01, mem_mb: 40, nodes: ["harvester-node2"], hardware: [],
       images: ["dperson/samba:latest"], ports: [{ port: 445, ip: "192.0.2.245" }],
@@ -818,7 +818,7 @@
       capacity: {blocked:false, blockers:[], warnings:[], nodes:[], fingerprint:"demo"}},
     "/api/settings": { thresholds: { cpu: { warning: 70, critical: 88 }, memory: { warning: 70, critical: 88 }, disk: { warning: 75, critical: 90 }, temperature: { warning: 70, critical: 85 } }, smart: { temperature: { warning: 55, critical: 65 }, reallocated_warning: 1, pending_critical: 1, uncorrectable_critical: 1, notify_failures: true }, updates: { policy: "approval_required", notify_available: true, notify_failures: true, maintenance: { days: [0, 1, 2, 3, 4, 5, 6], start: "02:00", duration_minutes: 120 } }, placement: { rebalance: "suggest", mode: "standby", standby_nodes: ["harvester-node3"] }, site_name: "Main site", mcp: { enabled: true }, metrics: { enabled: false }, restore_swap: { keep_days: 7 },
       audit: { file: true },
-      info: { version: "2.9.1-dev.6", namespace: "lab", storage_class: "longhorn-r2", vip: "192.0.2.242",
+      info: { version: "2.9.1-dev.7", namespace: "lab", storage_class: "longhorn-r2", vip: "192.0.2.242",
         kubernetes: "v1.32.4+rke2r1",
         node_probe: { state: "updated", detail: "homestead-nodeprobe updated to this release's scripts" },
         permissions: { state: "current", detail: "homestead has everything this release uses" } } },
@@ -1203,13 +1203,13 @@
       { name: "staging", url: "http://192.0.2.252:8088", user: "admin", added: "2026-05-02 18:40" }],
     "/api/move/clusters/check": (url, init) => {
       const name = JSON.parse(init?.body || "{}").name;
-      if (name === "dr-site") return { name, version: "", protocol: null, local_version: "2.9.1-dev.6", local_protocol: 1,
+      if (name === "dr-site") return { name, version: "", protocol: null, local_version: "2.9.1-dev.7", local_protocol: 1,
         state: "unreachable", message: "could not reach dr-site: no answer from http://192.0.2.251:8088" };
-      if (name === "staging") return { name, version: "2.8.190", protocol: 1, local_version: "2.9.1-dev.6",
+      if (name === "staging") return { name, version: "2.8.190", protocol: 1, local_version: "2.9.1-dev.7",
         local_protocol: 1, state: "differs", compatible: true,
-        message: "staging runs 2.8.190 and this one 2.9.1-dev.6. Moves work between them, and this Homestead is the newer of the two." };
-      return { name, version: "2.9.1-dev.6", protocol: 1, local_version: "2.9.1-dev.6", local_protocol: 1,
-        state: "same", compatible: true, message: "Both run Homestead 2.9.1-dev.6." };
+        message: "staging runs 2.8.190 and this one 2.9.1-dev.7. Moves work between them, and this Homestead is the newer of the two." };
+      return { name, version: "2.9.1-dev.7", protocol: 1, local_version: "2.9.1-dev.7", local_protocol: 1,
+        state: "same", compatible: true, message: "Both run Homestead 2.9.1-dev.7." };
     },
     "/api/move/clusters/add": [], "/api/move/clusters/remove": [],
     // branch is ready to move from; staging has no backup storage yet.
@@ -1224,7 +1224,7 @@
     "/api/move/clusters/storage": { ok: true, detail: "backup storage is starting on staging at http://192.0.2.244:9000" },
     "/api/move/inventory": { namespace: "lab", movable: 2, workloads: [] },
     "/api/move/remote": { cluster: "branch", url: "http://192.0.2.250:8088",
-      namespace: "lab", version: "2.9.1-dev.6", protocol: 1, movable: 2, workloads: [
+      namespace: "lab", version: "2.9.1-dev.7", protocol: 1, movable: 2, workloads: [
         { name: "frigate", namespace: "lab", kind: "container", image: "ghcr.io/blakeblackshear/frigate:stable",
           replicas: 1, running: true, containers: ["frigate"], hardware: ["igpu"],
           ports: [{ container: 5000, protocol: "TCP" }], movable: true, blockers: [],
@@ -1287,9 +1287,9 @@
         volume_mode: isVm ? "Block" : "Filesystem", backing_image: "" }], total_gb: isVm ? 32 : 10 };
       })(),
     "/api/move/start": { id: "d1", status: "running" },
-    "/api/host-console": { version: "2.9.1-dev.6", enabled: true, hosts: 2, installed: 2, current: 1, settled: false, harvester: false, nodes: [
+    "/api/host-console": { version: "2.9.1-dev.7", enabled: true, hosts: 2, installed: 2, current: 1, settled: false, harvester: false, nodes: [
       { name: "node-1", ready: true, enabled: true, version: "2.8.243", current: false, detail: "Installed 2.8.243. Update available." },
-      { name: "node-2", ready: true, enabled: true, current: true, version: "2.9.1-dev.6", detail: "Installed 2.9.1-dev.6, which matches this release" },
+      { name: "node-2", ready: true, enabled: true, current: true, version: "2.9.1-dev.7", detail: "Installed 2.9.1-dev.7, which matches this release" },
       { name: "node-3", ready: true, native: true, detail: "Native Harvester console" }] },
     "/api/compose/preview": () => ({ capacity_token: "demo-compose-review", capacity: {
       status: "fits", blocked: false, requires_confirmation: true, pods: 3,
@@ -1997,7 +1997,7 @@ ssh_pwauth: true
     "/api/volumes/reclass/start": { ok: true, operation: { id: "op4" } },
     "/api/self/health": () => {
       const now = Date.now() / 1000;
-      return { version: "2.9.1-dev.6", leader: true, identity: "homestead-6d9f-abcde",
+      return { version: "2.9.1-dev.7", leader: true, identity: "homestead-6d9f-abcde",
         api: { ok: true, ms: 38 },
         replicas: { desired: 1, pods: [{ name: "homestead-6d9f-abcde", node: "harvester-node1", ready: true, leader: true, this: true }] },
         loops: [{ name: "sampler", label: "Live charts", state: "ok", last_ok: now - 12, error: "", every: 30 },
@@ -2290,7 +2290,7 @@ ssh_pwauth: true
     },
     // Each upgrade's check and the pairs running now are what
     // homestead_upgrade_check says for these versions. window.__demoUpgradeCheck
-    // shows a newer k3s cluster whose next step leaves KubeVirt's support matrix.
+    // shows a newer k3s cluster whose next step KubeVirt does not test.
     "/api/updates/validated": () => ({ generated: "2026-11-18T00:00:00Z", source: "built-in", stale: false, age_days: 0, signed: false,
       fetched: null, error: "", first_tier: ["ubuntu-26.04-amd64", "ubuntu-26.04-arm64"],
       settings: { platform: "validated", host: "validated", ...(window.__demoValidated || {}) } }),
@@ -2301,13 +2301,13 @@ ssh_pwauth: true
       const matrix = "https://github.com/kubevirt/sig-release/blob/f3d8a41eb14bc3f7ee8b29e8fcf5b940523af7a4/releases/k8s-support-matrix.md";
       const lh = "https://github.com/longhorn/longhorn/tree/v1.12.1/chart", checked = "2026-10-23";
       const eol = v => ({ id: "kubevirt-kubernetes", status: "eol", title: `KubeVirt ${v} on Kubernetes 1.31`, source: matrix, checked,
-        detail: `KubeVirt ${v} supports Kubernetes 1.31, but Kubernetes no longer maintains 1.31 (KubeVirt's support matrix, as of 2026-10-23). None of the Kubernetes versions it supports is still maintained.` });
+        detail: `KubeVirt ${v} is supported on Kubernetes 1.31, but Kubernetes 1.31 no longer gets updates. None of the Kubernetes versions KubeVirt ${v} is supported on still gets updates.` });
       const now = Math.floor(Date.now() / 1000), suc = "Upgraded by Rancher's system-upgrade-controller: servers one at a time, then agents.";
       if (window.__demoUpgradeCheck) return { distribution: "k3s", harvester: false, checked: now, components: [
         { id: "cluster", name: "k3s", installed: "v1.36.4+k3s1", newest: "v1.37.1+k3s1", next: "v1.37.1+k3s1", behind: true, how: "suc", note: suc,
           notes_url: "https://github.com/k3s-io/k3s/releases/tag/v1.37.1+k3s1", nodes: { "node-1": "v1.36.4+k3s1" },
           check: { to: "v1.37.1+k3s1", verdict: "blocked", checked, findings: [{ level: "block", title: "KubeVirt 1.9 is not tested on Kubernetes 1.37", source: matrix,
-            detail: "KubeVirt 1.9 supports Kubernetes 1.34, 1.35 and 1.36 (its support matrix, as of 2026-10-23). It may run, but it is not tested on 1.37. No KubeVirt release in Homestead's table supports 1.37 yet." }] } },
+            detail: "KubeVirt 1.9 is supported on Kubernetes 1.34, 1.35 and 1.36, and this cluster runs Kubernetes 1.37. Virtual machines may still work, but the KubeVirt project does not test KubeVirt 1.9 on 1.37. No KubeVirt release is supported on Kubernetes 1.37 yet, according to KubeVirt's compatibility table, as Homestead last read it on 23 October 2026." }] } },
         { id: "longhorn", name: "Longhorn", installed: "v1.12.0", newest: "v1.13.0", next: "v1.12.1", behind: true, how: "helmchart", steps_left: true, note: "",
           notes_url: "https://github.com/longhorn/longhorn/releases/tag/v1.12.1",
           check: { to: "v1.12.1", verdict: "check", checked, findings: [
@@ -2317,7 +2317,7 @@ ssh_pwauth: true
         { id: "kubevirt", name: "KubeVirt", installed: "v1.9.1", newest: "v1.10.0", next: "", behind: true, how: "helmchart", phase: "Deployed", note: "",
           held: [{ version: "v1.10.0", status: "untested", reason: "" }], versions_note: "1 newer version not yet validated" }],
         pairs: [{ id: "kubevirt-kubernetes", status: "supported", title: "KubeVirt 1.9 on Kubernetes 1.36", source: matrix, checked,
-          detail: "KubeVirt 1.9 supports Kubernetes 1.34, 1.35 and 1.36 (its support matrix, as of 2026-10-23)." }] };
+          detail: "KubeVirt 1.9 is supported on Kubernetes 1.34, 1.35 and 1.36, according to KubeVirt's compatibility table, as Homestead last read it on 23 October 2026." }] };
       if (demoPlatform === "harvester") return { distribution: "harvester", harvester: true, checked: now, pairs: [eol("1.4")], components: [
           { id: "cluster", name: "Harvester", how: "harvester", installed: "" },
           { id: "longhorn", name: "Longhorn", installed: "v1.8.1", newest: "v1.9.1", next: "", behind: true, how: "harvester",
@@ -3542,9 +3542,9 @@ ssh_pwauth: true
             env: {added: ["FRIGATE_AUTH"], removed: ["FRIGATE_LEGACY_UI"], changed: ["LIBVA_DRIVER_NAME", "TZ"], set_by_app: ["TZ"]},
             user: {was: "root", now: "1000"}, build_env_changed: 3, none: false}}],
         // Homestead's own: same settings, only build details moved.
-        homestead: [{container: "homestead", from_tag: "2.8.331", to_tag: "2.9.1-dev.6", from_version: "2.8.331", to_version: "2.9.1-dev.6",
+        homestead: [{container: "homestead", from_tag: "2.8.331", to_tag: "2.9.1-dev.7", from_version: "2.8.331", to_version: "2.9.1-dev.7",
           source: "https://github.com/example/homestead",
-          links: {release: "https://github.com/example/homestead/releases?q=2.9.1-dev.6&expanded=true"},
+          links: {release: "https://github.com/example/homestead/releases?q=2.9.1-dev.7&expanded=true"},
           changes: {...none, build_env_changed: 1}}],
       }[name];
       // Others: an image that carries no labels.
@@ -3575,7 +3575,7 @@ ssh_pwauth: true
         images: [{ container: "home-assistant", deployed: "ghcr.io/home-assistant/home-assistant:2026.8", candidate: "ghcr.io/home-assistant/home-assistant:2026.9", candidate_tag: "2026.9", remote_digest: "sha256:def", available: true }] },
       // Homestead's own release, offered on the top bar and under Settings › Updates.
       { ns: "lab", name: "homestead", homestead: "self", available: true, can_rollback: true,
-        images: [{ container: "homestead", deployed: `ghcr.io/homestead-lab/homestead:${typeof HOMESTEAD_VERSION === "string" ? HOMESTEAD_VERSION : "2.9.1-dev.6"}`, candidate: "ghcr.io/homestead-lab/homestead:2.10.0", candidate_tag: "2.10.0", remote_digest: "sha256:ghi", available: true }] },
+        images: [{ container: "homestead", deployed: `ghcr.io/homestead-lab/homestead:${typeof HOMESTEAD_VERSION === "string" ? HOMESTEAD_VERSION : "2.9.1-dev.7"}`, candidate: "ghcr.io/homestead-lab/homestead:2.10.0", candidate_tag: "2.10.0", remote_digest: "sha256:ghi", available: true }] },
       // Deployed by Flux from git: its update is a notice, made in git (#296).
       { ns: "monitoring", name: "loki", available: true, can_rollback: false,
         managed: { by: "Flux", source: "Kustomization flux-system/monitoring", detected: true },
@@ -3806,7 +3806,7 @@ ssh_pwauth: true
   Object.assign(responses, {
     "/api/config/parts": demoConfigParts.map(([id, label, detail, dflt, caution]) => ({ id, label, detail, caution: caution || "",
       default: id !== "users", present: id !== "vmstore" })),
-    "/api/config/backup": { format: "homestead-config-backup", version: 1, homestead: "2.9.1-dev.6", site: "Main site",
+    "/api/config/backup": { format: "homestead-config-backup", version: 1, homestead: "2.9.1-dev.7", site: "Main site",
       created: new Date().toISOString(), parts: [] },
     "/api/config/inspect": { homestead: "2.8.209", site: "Main site", created: "2026-09-26T21:40:00Z",
       parts: demoConfigParts.map(([id, label, detail, , caution], i) => ({ id, label, detail, caution: caution || "", default: id !== "users",
@@ -4038,7 +4038,7 @@ ssh_pwauth: true
       ? { ...row, status: "succeeded", progress: 100, message: "Image cached" } : row);
     const moves = responses["/api/move/moves"];
     responses["/api/move/moves"] = (...args) => moves(...args).filter(row => row.status !== "failed");
-    for (const site of demoSites.filter(row => !row.reachable)) Object.assign(site, { reachable: true, version: "2.9.1-dev.6", error: "", checking: false, answered: true });
+    for (const site of demoSites.filter(row => !row.reachable)) Object.assign(site, { reachable: true, version: "2.9.1-dev.7", error: "", checking: false, answered: true });
     const mqtt = responses["/api/mqtt/preview"].states[0].payload;
     Object.assign(mqtt, { health: "healthy", vol_total: storage.volumes, vol_degraded: 0, vol_faulted: 0 });
   } else {
