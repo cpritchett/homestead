@@ -68,5 +68,12 @@ jobs:
           cosign verify "$IMAGE@$DIGEST" \
             --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
-          docker buildx imagetools create --tag "$IMAGE:2.10.0-lab-amd64" "$IMAGE@$DIGEST"
+          # New helper pods use the running application's version as their tag.
+          # Preserve this tag if the normal release already published it.
+          if docker buildx imagetools inspect "$IMAGE:2.10.0" >/dev/null 2>&1; then
+            echo "The version tag already exists. Use the normal release."
+            exit 1
+          fi
+          docker buildx imagetools create \
+            --tag "$IMAGE:2.10.0-lab-amd64" --tag "$IMAGE:2.10.0" "$IMAGE@$DIGEST"
           echo "Test image \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
