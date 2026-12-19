@@ -6,6 +6,7 @@ in one place, so no module spells a name or key its own way.
 """
 
 import hashlib
+import os
 import urllib.parse
 
 import homestead_version
@@ -15,7 +16,7 @@ DOMAIN = "homestead.io"
 NODEPROBE = f"{BRAND}-nodeprobe"
 
 # Where Homestead's own image is published.
-IMAGE = "ghcr.io/homestead-lab/homestead"
+IMAGE = os.environ.get("HOMESTEAD_IMAGE_REPOSITORY", "").strip() or "ghcr.io/homestead-lab/homestead"
 # What Homestead's helper pods and init containers run: its own image, of this
 # release. It is one image Homestead builds, upgrades (apk upgrade) and scans,
 # and the node probe has already put it on every node. The stock alpine:3.24
