@@ -1,5 +1,5 @@
 {
- "generated": "2026-11-19T00:00:00Z",
+ "generated": "2026-12-26T10:59:47Z",
  "host": {
   "ubuntu-26.04-amd64": [
    {
@@ -18,15 +18,93 @@
       "kernel.apparmor_restrict_unprivileged_unconfined": "0"
      }
     }
+   },
+   {
+    "affects": [],
+    "evidence": "https://github.com/cpritchett/homestead/actions/runs/51937769293",
+    "not_covered": [
+     "gpu-passthrough",
+     "real-disks"
+    ],
+    "package": "linux-image-7.0.0-56-generic",
+    "reason": "install failed",
+    "status": "bad",
+    "tested": "2026-12-26",
+    "version": "7.0.0-56.56"
+   },
+   {
+    "affects": [],
+    "evidence": "https://github.com/cpritchett/homestead/actions/runs/51937769293",
+    "not_covered": [
+     "gpu-passthrough",
+     "real-disks"
+    ],
+    "package": "linux-image-7.3.0-23-generic",
+    "reason": "install failed",
+    "status": "bad",
+    "tested": "2026-12-26",
+    "version": "7.3.0-23.23~26.04.1"
    }
   ]
  },
  "images": {},
  "platform": {
   "cdi": [],
-  "k3s": [],
-  "kubevirt": [],
-  "longhorn": [],
-  "rke2": []
+  "k3s": [
+   {
+    "affects": [],
+    "evidence": "https://github.com/cpritchett/homestead/actions/runs/51937769293",
+    "not_covered": [
+     "gpu-passthrough",
+     "real-disks"
+    ],
+    "reason": "install failed",
+    "status": "bad",
+    "tested": "2026-12-26",
+    "version": "v1.37.4+k3s1"
+   }
+  ],
+  "kubevirt": [
+   {
+    "affects": [],
+    "evidence": "https://github.com/cpritchett/homestead/actions/runs/51937769293",
+    "not_covered": [
+     "gpu-passthrough",
+     "real-disks"
+    ],
+    "reason": "install failed",
+    "status": "bad",
+    "tested": "2026-12-26",
+    "version": "v1.10.0"
+   }
+  ],
+  "longhorn": [
+   {
+    "affects": [],
+    "evidence": "https://github.com/cpritchett/homestead/actions/runs/51937769293",
+    "not_covered": [
+     "gpu-passthrough",
+     "real-disks"
+    ],
+    "reason": "install failed",
+    "status": "bad",
+    "tested": "2026-12-26",
+    "version": "v1.13.1"
+   }
+  ],
+  "rke2": [
+   {
+    "affects": [],
+    "evidence": "https://github.com/cpritchett/homestead/actions/runs/51937769293",
+    "not_covered": [
+     "gpu-passthrough",
+     "real-disks"
+    ],
+    "reason": "install failed",
+    "status": "bad",
+    "tested": "2026-12-26",
+    "version": "v1.37.4+rke2r1"
+   }
+  ]
  }
 }
